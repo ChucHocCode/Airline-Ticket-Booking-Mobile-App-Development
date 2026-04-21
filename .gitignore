@@ -1,0 +1,10 @@
+node_modules
+**/node_modules
+.expo
+.expo-shared
+.env
+backend/.env
+frontend/.env
+web-build
+*.log
+.DS_Store

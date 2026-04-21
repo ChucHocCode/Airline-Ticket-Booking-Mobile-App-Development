@@ -1,0 +1,20 @@
+{
+  "payments": [
+    {
+      "paymentId": "PMT001",
+      "bookingCode": "WNX7K9",
+      "method": "QR",
+      "amount": 1500000,
+      "status": "paid",
+      "timestamp": "2026-04-15T21:30:00"
+    },
+    {
+      "paymentId": "PMT002",
+      "bookingCode": "WNA2P4",
+      "method": "card",
+      "amount": 1500000,
+      "status": "paid",
+      "timestamp": "2026-04-15T22:15:00"
+    }
+  ]
+}

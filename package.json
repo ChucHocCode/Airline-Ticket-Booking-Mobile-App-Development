@@ -1,0 +1,15 @@
+{
+  "name": "maybay-booking-monorepo",
+  "private": true,
+  "workspaces": [
+    "frontend",
+    "backend"
+  ],
+  "scripts": {
+    "start": "npm --workspace frontend run start",
+    "start:web": "npm --workspace frontend run web",
+    "start:mobile": "npm --workspace frontend run start",
+    "dev:api": "npm --workspace backend run dev",
+    "start:api": "npm --workspace backend run start"
+  }
+}

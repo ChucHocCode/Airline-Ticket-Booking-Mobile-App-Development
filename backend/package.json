@@ -1,0 +1,13 @@
+{
+  "name": "maybay-backend",
+  "version": "1.0.0",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "express": "^5.2.1",
+    "mysql2": "^3.22.1",
+    "cors": "^2.8.6"
+  }
+}

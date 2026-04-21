@@ -1,0 +1,22 @@
+{
+  "refunds": [
+    {
+      "refundId": "RF001",
+      "bookingCode": "WNX7K9",
+      "type": "refund",
+      "status": "completed",
+      "reason": "Khach yeu cau hoan ve",
+      "timestamp": "2026-04-16T09:00:00"
+    }
+  ],
+  "exchanges": [
+    {
+      "exchangeId": "EX001",
+      "bookingCode": "WNA2P4",
+      "oldFlightId": "VN123",
+      "newFlightId": "VN456",
+      "status": "completed",
+      "timestamp": "2026-04-16T10:00:00"
+    }
+  ]
+}

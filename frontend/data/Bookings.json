@@ -1,0 +1,44 @@
+{
+  "bookings": [
+    {
+      "bookingCode": "WNX7K9",
+      "passenger": "nguyen.minh@demo.vn",
+      "flightId": "VN123",
+      "status": "reserved",
+      "latestEvent": "Dat cho thanh cong",
+      "reason": "Cho thanh toan"
+    },
+    {
+      "bookingCode": "WNA2P4",
+      "passenger": "tran.ha@demo.vn",
+      "flightId": "VN123",
+      "status": "paid",
+      "latestEvent": "Cap nhat tu thanh toan",
+      "reason": "Da quet QR thanh cong"
+    },
+    {
+      "bookingCode": "WNB5L1",
+      "passenger": "pham.quynh@demo.vn",
+      "flightId": "VJ615",
+      "status": "paid",
+      "latestEvent": "Cap nhat tu thanh toan",
+      "reason": "Da thanh toan bang vi"
+    },
+    {
+      "bookingCode": "WNC8R3",
+      "passenger": "le.tuan@demo.vn",
+      "flightId": "VN832",
+      "status": "refunded",
+      "latestEvent": "Yeu cau hoan ve hoan tat",
+      "reason": "Khach thay doi lich"
+    },
+    {
+      "bookingCode": "WND1M6",
+      "passenger": "hoang.nam@demo.vn",
+      "flightId": "VN789",
+      "status": "exchanged",
+      "latestEvent": "Yeu cau doi ve hoan tat",
+      "reason": "Doi gio bay"
+    }
+  ]
+}
