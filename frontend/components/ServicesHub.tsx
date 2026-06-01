@@ -24,7 +24,7 @@ type Flight = {
   airline: string;
 };
 
-type BookingStatus = 'reserved' | 'paid' | 'refunded' | 'exchanged';
+type BookingStatus = 'reserved' | 'paid' | 'refunded' | 'exchanged' | 'cancelled';
 
 type Booking = {
   bookingCode: string;
@@ -33,6 +33,7 @@ type Booking = {
   status: BookingStatus;
   latestEvent: string;
   reason: string;
+  totalPrice?: number;
 };
 
 type PaymentMethod = 'QR';
@@ -120,7 +121,12 @@ import {
   fetchPayments,
   fetchRefunds,
   fetchExchanges,
-} from '../services/api';
+  updateBookingStatus,
+  cancelBookingApi,
+  createPaymentRecord,
+  createRefundApi,
+  createExchangeApi,
+} from '../src/services/api';
 
 
 
@@ -134,10 +140,11 @@ const menuItems: { key: ScreenKey; label: string }[] = [
 ];
 
 const statusText: Record<BookingStatus, string> = {
-  reserved: 'Dang giu cho',
-  paid: 'Da thanh toan',
-  refunded: 'Da hoan ve',
-  exchanged: 'Da doi ve',
+  reserved: 'Đang giữ chỗ',
+  paid: 'Đã thanh toán',
+  refunded: 'Đã hoàn vé',
+  exchanged: 'Đã đổi vé',
+  cancelled: 'Đã hủy',
 };
 
 const statusColor: Record<BookingStatus, { bg: string; fg: string }> = {
@@ -145,6 +152,7 @@ const statusColor: Record<BookingStatus, { bg: string; fg: string }> = {
   paid: { bg: '#d9f2e3', fg: '#1f7b49' },
   refunded: { bg: '#f9e7da', fg: '#a25e1e' },
   exchanged: { bg: '#e7dbfa', fg: '#6f46a8' },
+  cancelled: { bg: '#f3f4f6', fg: '#6b7280' },
 };
 
 const reasonOptions = [
@@ -270,6 +278,7 @@ export default function ServicesHub({
   const [detailBookingCode, setDetailBookingCode] = useState('');
   const [ticketDetailSource, setTicketDetailSource] = useState<TicketDetailSource>('status');
   const [lastSuccessPayment, setLastSuccessPayment] = useState<Payment | null>(null);
+  const [cancelledCodes, setCancelledCodes] = useState<Set<string>>(new Set());
   const [refundPayoutMethod, setRefundPayoutMethod] = useState<RefundPayoutMethod | ''>('');
   const [refundExchangeLogs, setRefundExchangeLogs] = useState<RefundExchangeTransactionLog[]>([]);
   const [latestRefundExchangeReceipt, setLatestRefundExchangeReceipt] = useState<RefundExchangeReceipt | null>(null);
@@ -405,11 +414,12 @@ export default function ServicesHub({
   const detailFlight = detailBooking ? flightById[detailBooking.flightId] : undefined;
 
   const paymentAmount = useMemo(() => {
-    if (!paymentBooking) {
-      return 0;
-    }
+    if (!paymentBooking) return 0;
     const storedPayment = paymentMap[paymentBooking.bookingCode];
-    const calculatedAmount = (flightById[paymentBooking.flightId]?.price ?? 0) + 210000;
+    // Ưu tiên totalPrice đã lưu trong booking (bao gồm hành lý, ghế, bảo hiểm)
+    const calculatedAmount = paymentBooking.totalPrice
+      ? paymentBooking.totalPrice
+      : (flightById[paymentBooking.flightId]?.price ?? 0) + 210000;
     if (storedPayment) {
       return Math.max(storedPayment.amount, calculatedAmount);
     }
@@ -436,7 +446,13 @@ export default function ServicesHub({
   }, []);
 
   const paymentQrValue = useMemo(() => {
-    return paymentSessionUrl || 'SKYBLUE|PAYMENT|PENDING';
+    if (!paymentSessionUrl) return 'SKYBLUE|PAYMENT|PENDING';
+    // If session URL is already a http(s) link, use it. Otherwise (raw EMV payload),
+    // wrap it into a confirmation endpoint so scanning opens a confirmation page.
+    if (/^https?:\/\//i.test(paymentSessionUrl)) return paymentSessionUrl;
+    const booking = paymentBooking?.bookingCode || actionBooking?.bookingCode || '';
+    const amount = paymentAmount || '';
+    return `${paymentGatewayBaseUrl}/confirm?payload=${encodeURIComponent(paymentSessionUrl)}&booking=${encodeURIComponent(booking)}&amount=${encodeURIComponent(amount)}`;
   }, [paymentSessionUrl]);
 
   useEffect(() => {
@@ -634,6 +650,7 @@ export default function ServicesHub({
           type: 'ticket',
           pnr: paymentBooking.bookingCode,
           passenger: paymentBooking.passenger,
+          phone: paymentBooking.phone || '',
           amount: paymentAmount,
         }),
       });
@@ -687,6 +704,7 @@ export default function ServicesHub({
           type: requestType,
           pnr: actionBooking.bookingCode,
           passenger: actionBooking.passenger,
+          phone: actionBooking.phone || '',
           amount: Math.max(0, amount),
         }),
       });
@@ -777,6 +795,9 @@ export default function ServicesHub({
             );
             setLastSuccessPayment(record);
             setDetailBookingCode(paymentBooking.bookingCode);
+
+            // Persist lên backend
+            createPaymentRecord(paymentBooking.bookingCode, paymentAmount, paymentMethod).catch(() => {});
           }
         }
       } catch {
@@ -875,6 +896,18 @@ export default function ServicesHub({
     if (exchangeFlightId === '' && exchangeCandidates[0]) {
       setExchangeFlightId(exchangeCandidates[0].flightId);
     }
+  }
+
+  function cancelBooking(bookingCode: string) {
+    setCancelledCodes((prev) => new Set([...prev, bookingCode]));
+    // Persist lên backend (fire-and-forget, local state đã cập nhật)
+    cancelBookingApi(bookingCode).catch(() => {});
+    navigate('status');
+  }
+
+  function getEffectiveStatus(booking: Booking): BookingStatus {
+    if (cancelledCodes.has(booking.bookingCode)) return 'cancelled';
+    return booking.status;
   }
 
   function loadRequestBooking() {
@@ -1134,6 +1167,9 @@ export default function ServicesHub({
     setLastSuccessPayment(record);
     setDetailBookingCode(paymentBooking.bookingCode);
     setPaymentQrConfirmed(true);
+
+    // Persist lên backend
+    createPaymentRecord(paymentBooking.bookingCode, paymentAmount, paymentMethod).catch(() => {});
   }
 
   function submitRefund() {
@@ -1155,6 +1191,9 @@ export default function ServicesHub({
           : booking
       )
     );
+
+    // Persist lên backend
+    createRefundApi(actionBooking.bookingCode, reasonText).catch(() => {});
 
     setIsRefundExchangePayment(true);
     setActiveBookingCode(actionBooking.bookingCode);
@@ -1198,6 +1237,14 @@ export default function ServicesHub({
           : booking
       )
     );
+
+    // Persist lên backend
+    createExchangeApi(
+      actionBooking.bookingCode,
+      actionBooking.flightId,
+      targetExchangeFlight.flightId,
+      reasonText,
+    ).catch(() => {});
 
     setIsRefundExchangePayment(true);
     setActiveBookingCode(actionBooking.bookingCode);
@@ -1397,7 +1444,7 @@ export default function ServicesHub({
       const exchangeChangeFee = 200000;
       const exchangeNeedPay = exchangeOriginalFare - exchangeNewFare - exchangeChangeFee;
       const currentSettlementAmount = isRefund ? refundRealAmount : Math.abs(exchangeNeedPay);
-      const refundExchangeQrLink = paymentSessionUrl || buildPaymentQrLink({
+      const refundExchangeQrLink = (paymentSessionUrl && (/^https?:\/\//i.test(paymentSessionUrl) ? paymentSessionUrl : `${paymentGatewayBaseUrl}/confirm?payload=${encodeURIComponent(paymentSessionUrl)}&booking=${encodeURIComponent(actionBooking?.bookingCode||'')}&amount=${encodeURIComponent(currentSettlementAmount||'')}`)) || buildPaymentQrLink({
         type: isRefund ? 'refund' : 'exchange',
         bookingCode: actionBooking.bookingCode,
         passenger: actionBooking.passenger,
@@ -1860,128 +1907,133 @@ export default function ServicesHub({
     if (!detailBooking || !detailFlight) {
       return (
         <View style={styles.contentPanel}>
-          <Text style={styles.sectionTitle}>Khong tim thay thong tin ve</Text>
+          <Text style={styles.sectionTitle}>Không tìm thấy thông tin vé</Text>
           <Pressable style={styles.secondaryBtn} onPress={() => navigate('status')}>
-            <Text style={styles.secondaryBtnText}>Quay lai danh sach</Text>
+            <Text style={styles.secondaryBtnText}>Quay lại danh sách</Text>
           </Pressable>
         </View>
       );
     }
 
-    const detailBackScreen: ScreenKey = ticketDetailSource === 'refundExchange' ? 'refundExchange' : 'status';
-    const refundExchangeCompleted = isRefundExchangeCompleted(detailBooking);
-    const hidePrimaryAction =
-      ticketDetailSource === 'status' && (detailBooking.status === 'paid' || refundExchangeCompleted);
-    const detailLatestEventText = getBookingLatestEventText(detailBooking);
+    const effectiveStatus = getEffectiveStatus(detailBooking);
+    const statusInfo = statusColor[effectiveStatus] ?? statusColor.reserved;
+    const amount = paymentMap[detailBooking.bookingCode]?.amount ?? detailFlight.price;
 
     return (
       <View style={styles.contentPanel}>
-        <Text style={styles.sectionTitle}>Chi tiet ve {detailBooking.bookingCode}</Text>
-
-        <View style={[styles.formGrid, isMobile && styles.formGridMobile]}>
-          <View style={styles.gridCol}>
-            <Text style={styles.sectionLabel}>Thong tin ve</Text>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Ma dat cho</Text>
-              <Text style={styles.calcValue}>{detailBooking.bookingCode}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Lien he</Text>
-              <Text style={styles.calcValue}>{detailBooking.passenger}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Hanh trinh</Text>
-              <Text style={styles.calcValue}>{`${detailFlight.from} -> ${detailFlight.to}`}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Ngay bay</Text>
-              <Text style={styles.calcValue}>{toDateLabel(detailFlight.departureTime)}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Tong tien</Text>
-              <Text style={styles.calcValue}>{formatMoney(paymentMap[detailBooking.bookingCode]?.amount ?? detailFlight.price)}</Text>
-            </View>
-          </View>
-
-          <View style={styles.gridCol}>
-            <Text style={styles.sectionLabel}>Trang thai hien tai</Text>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Trang thai</Text>
-              <Text style={styles.calcValue}>{getBookingStatusText(detailBooking)}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Su kien gan nhat</Text>
-              <Text style={styles.calcValue}>{detailLatestEventText}</Text>
-            </View>
-            <View style={styles.detailRow}>
-              <Text style={styles.calcLabel}>Nguyen nhan</Text>
-              <Text style={styles.calcValue}>{detailBooking.reason}</Text>
-            </View>
-
-            <View style={styles.actionBarBetween}>
-              <Pressable style={styles.secondaryBtn} onPress={() => navigate(detailBackScreen)}>
-                <Text style={styles.secondaryBtnText}>Quay lai danh sach</Text>
-              </Pressable>
-              {!hidePrimaryAction && (
-                <Pressable
-                  style={styles.primaryBtn}
-                  onPress={() => {
-                    if (detailBooking.status === 'reserved') {
-                      setPaymentLookupCode(detailBooking.bookingCode);
-                      setActiveBookingCode(detailBooking.bookingCode);
-                      setViewingRefundExchangeBookingCode('');
-                      navigate('payment');
-                      return;
-                    }
-                    if (detailBooking.status === 'paid') {
-                      setActionBookingCode(detailBooking.bookingCode);
-                      setRequestType('refund');
-                      setRequestReason('');
-                      setRequestNote('');
-                      setSelectedPassenger(true);
-                      setExchangeFlightId('');
-                      setViewingRefundExchangeBookingCode('');
-                      setActiveScreen('refundExchange');
-                      return;
-                    }
-                    if (detailBooking.status === 'refunded' || detailBooking.status === 'exchanged') {
-                      const exchangeRecord = exchanges.find((item) => item.bookingCode === detailBooking.bookingCode);
-                      setActionBookingCode(detailBooking.bookingCode);
-                      setActiveBookingCode(detailBooking.bookingCode);
-                      setPaymentLookupCode(detailBooking.bookingCode);
-                      setRequestType(detailBooking.status === 'exchanged' ? 'exchange' : 'refund');
-                      setRequestReason(detailBooking.reason || 'Ly do khac');
-                      setRequestNote('');
-                      setViewingRefundExchangeBookingCode('');
-                      setPaymentQrConfirmed(false);
-                      setPaymentQrScanned(false);
-                      setPaymentSessionToken('');
-                      setPaymentSessionUrl('');
-                      setAcceptPaymentTerms(false);
-                      setIsRefundExchangePayment(true);
-                      if (detailBooking.status === 'exchanged' && exchangeRecord) {
-                        setExchangeOldFlightIdOverride(exchangeRecord.oldFlightId);
-                        setExchangeFlightId(exchangeRecord.newFlightId);
-                      } else {
-                        setExchangeOldFlightIdOverride('');
-                      }
-                      navigate('payment');
-                      return;
-                    }
-                    navigate('refundExchange');
-                  }}>
-                  <Text style={styles.primaryBtnText}>
-                    {detailBooking.status === 'reserved'
-                      ? 'Sang trang thanh toan'
-                      : detailBooking.status === 'paid'
-                        ? 'Hoàn/Đổi vé'
-                        : 'Di den trang thanh toan'}
-                  </Text>
-                </Pressable>
-              )}
-            </View>
+        {/* Header */}
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
+          <Text style={styles.sectionTitle}>Chi tiết vé</Text>
+          <View style={{ backgroundColor: statusInfo.bg, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 4 }}>
+            <Text style={{ color: statusInfo.fg, fontWeight: '700', fontSize: 13 }}>{statusText[effectiveStatus]}</Text>
           </View>
         </View>
+
+        {/* Flight info card */}
+        <View style={[styles.calcTable, { marginBottom: 14 }]}>
+          <View style={styles.calcRow}>
+            <Text style={styles.calcLabel}>Mã đặt chỗ</Text>
+            <Text style={[styles.calcValue, { fontWeight: '700' }]}>{detailBooking.bookingCode}</Text>
+          </View>
+          <View style={styles.calcRow}>
+            <Text style={styles.calcLabel}>Hành khách</Text>
+            <Text style={styles.calcValue}>{detailBooking.passenger}</Text>
+          </View>
+          <View style={styles.calcRow}>
+            <Text style={styles.calcLabel}>Hành trình</Text>
+            <Text style={styles.calcValue}>{detailFlight.from} → {detailFlight.to}</Text>
+          </View>
+          <View style={styles.calcRow}>
+            <Text style={styles.calcLabel}>Ngày bay</Text>
+            <Text style={styles.calcValue}>{toDateLabel(detailFlight.departureTime)}</Text>
+          </View>
+          <View style={[styles.calcRow, styles.calcRowStrong]}>
+            <Text style={styles.calcStrongLabel}>Tổng tiền</Text>
+            <Text style={styles.calcStrongValue}>{formatMoney(amount)}</Text>
+          </View>
+        </View>
+
+        {/* Action buttons by status */}
+        {effectiveStatus === 'reserved' && (
+          <View style={{ gap: 10 }}>
+            <Pressable
+              style={styles.primaryBtn}
+              onPress={() => {
+                setPaymentLookupCode(detailBooking.bookingCode);
+                setActiveBookingCode(detailBooking.bookingCode);
+                setViewingRefundExchangeBookingCode('');
+                navigate('payment');
+              }}>
+              <Text style={styles.primaryBtnText}>Thanh toán ngay</Text>
+            </Pressable>
+            <Pressable
+              style={[styles.secondaryBtn, { borderColor: '#ef4444' }]}
+              onPress={() => cancelBooking(detailBooking.bookingCode)}>
+              <Text style={[styles.secondaryBtnText, { color: '#ef4444' }]}>Hủy đặt chỗ</Text>
+            </Pressable>
+            <Pressable style={[styles.secondaryBtn, { opacity: 0.7 }]} onPress={() => navigate('status')}>
+              <Text style={styles.secondaryBtnText}>Quay lại</Text>
+            </Pressable>
+          </View>
+        )}
+
+        {effectiveStatus === 'paid' && (
+          <View style={{ gap: 10 }}>
+            <Pressable
+              style={styles.primaryBtn}
+              onPress={() => {
+                setActionBookingCode(detailBooking.bookingCode);
+                setRequestType('refund');
+                setRequestReason('');
+                setRequestNote('');
+                setSelectedPassenger(true);
+                setExchangeFlightId('');
+                setViewingRefundExchangeBookingCode('');
+                setActiveScreen('refundExchange');
+              }}>
+              <Text style={styles.primaryBtnText}>Hoàn / Đổi vé</Text>
+            </Pressable>
+            <Pressable style={styles.secondaryBtn} onPress={() => navigate('status')}>
+              <Text style={styles.secondaryBtnText}>Quay lại</Text>
+            </Pressable>
+          </View>
+        )}
+
+        {effectiveStatus === 'exchanged' && (
+          <View style={{ gap: 10 }}>
+            <Pressable
+              style={styles.primaryBtn}
+              onPress={() => {
+                const exchangeRecord = exchanges.find((item) => item.bookingCode === detailBooking.bookingCode);
+                setActionBookingCode(detailBooking.bookingCode);
+                setActiveBookingCode(detailBooking.bookingCode);
+                setPaymentLookupCode(detailBooking.bookingCode);
+                setRequestType('exchange');
+                setRequestReason(detailBooking.reason || 'Lý do khác');
+                setRequestNote('');
+                setViewingRefundExchangeBookingCode('');
+                setPaymentQrConfirmed(false);
+                setPaymentQrScanned(false);
+                setPaymentSessionToken('');
+                setPaymentSessionUrl('');
+                setAcceptPaymentTerms(false);
+                setIsRefundExchangePayment(true);
+                if (exchangeRecord) setExchangeOldFlightIdOverride(exchangeRecord.oldFlightId);
+                setActiveScreen('refundExchange');
+              }}>
+              <Text style={styles.primaryBtnText}>Hoàn / Đổi vé</Text>
+            </Pressable>
+            <Pressable style={styles.secondaryBtn} onPress={() => navigate('status')}>
+              <Text style={styles.secondaryBtnText}>Quay lại</Text>
+            </Pressable>
+          </View>
+        )}
+
+        {(effectiveStatus === 'refunded' || effectiveStatus === 'cancelled') && (
+          <Pressable style={styles.secondaryBtn} onPress={() => navigate('status')}>
+            <Text style={styles.secondaryBtnText}>Quay lại</Text>
+          </Pressable>
+        )}
       </View>
     );
   }

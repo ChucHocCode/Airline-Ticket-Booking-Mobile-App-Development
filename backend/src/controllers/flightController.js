@@ -22,6 +22,7 @@ async function listFlights(req, res, next) {
   const query = `
     SELECT
       f.id,
+      f.id AS flightId,
       f.flight_code AS flightCode,
       f.airline,
       f.departure_time AS departureTime,
@@ -30,9 +31,11 @@ async function listFlights(req, res, next) {
       f.seats_left AS seatsLeft,
       f.status,
       dep.code AS fromCode,
+      dep.code AS \`from\`,
       dep.name AS fromAirport,
       dep.city AS fromCity,
       arr.code AS toCode,
+      arr.code AS \`to\`,
       arr.name AS toAirport,
       arr.city AS toCity
     FROM flights f

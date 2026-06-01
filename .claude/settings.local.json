@@ -3,7 +3,19 @@
     "allow": [
       "Bash(npx expo *)",
       "Bash(npm install *)",
-      "Bash(xargs grep *)"
+      "Bash(xargs grep *)",
+      "Bash(Get-ChildItem -Path \"D:\\\\MayBay\" -Recurse -Force)",
+      "Bash(Select-Object -Property FullName)",
+      "Bash(Format-Table -AutoSize)",
+      "PowerShell(Get-ChildItem \"D:\\\\MayBay\\\\backend\\\\src\" -Recurse -File | Where-Object { $_.FullName -notmatch \"node_modules\" } | Select-Object FullName)",
+      "Bash(node *)",
+      "PowerShell(Test-Path *)",
+      "PowerShell(Get-Content *)",
+      "PowerShell(Test-Path \"D:\\\\MayBay\\\\frontend\\\\node_modules\\\\expo-constants\\\\package.json\"; node -e \"const C = require\\('D:/MayBay/frontend/node_modules/expo-constants'\\); console.log\\('ok'\\)\" 2>&1)",
+      "Bash(Get-ChildItem -Path \"D:\\\\MayBay\" -Recurse -Directory)",
+      "Bash(Select-Object -ExpandProperty FullName)",
+      "Bash(Sort-Object)",
+      "Bash(dir \"D:\\\\MayBay\\\\frontend\\\\src\\\\services\" /b)"
     ]
   }
 }

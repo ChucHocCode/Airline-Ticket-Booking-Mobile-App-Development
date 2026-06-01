@@ -91,18 +91,20 @@ function renderConfirmPage(session) {
       </div>
       <p class="warn" id="warnMsg">Chua nhap du ten nguoi nhan va so tai khoan.</p>
     ` : ''}
-    <button class="btn" id="confirmBtn">Dong y</button>
+    <form method="POST" action="/api/session/${session.token}/confirm" id="confirmForm">
+      <button class="btn" id="confirmBtn" type="submit">Dong y</button>
+    </form>
     <p class="hint" id="hint">${isRefund ? 'Nhap thong tin tai khoan de mo nut Dong y.' : 'Bam Dong y de gui xac nhan ve may tinh.'}</p>
   </div>
 
   <script>
-    const token = new URLSearchParams(location.search).get('token');
     const btn = document.getElementById('confirmBtn');
     const hint = document.getElementById('hint');
     const isRefund = ${isRefund ? 'true' : 'false'};
     const recipientNameInput = document.getElementById('recipientName');
     const recipientAccountInput = document.getElementById('recipientAccount');
     const warnMsg = document.getElementById('warnMsg');
+    const confirmForm = document.getElementById('confirmForm');
 
     const updateRefundButtonState = () => {
       if (!isRefund) {
@@ -132,34 +134,54 @@ function renderConfirmPage(session) {
       btn.disabled = false;
     }
 
-    btn.addEventListener('click', async () => {
-      let payload = undefined;
-      if (isRefund) {
-        const recipientName = (recipientNameInput?.value || '').trim();
-        const recipientAccount = (recipientAccountInput?.value || '').trim();
-        if (!recipientName || !recipientAccount) {
-          hint.textContent = 'Vui long nhap day du ten nguoi nhan va so tai khoan.';
-          return;
+    if (confirmForm) {
+      confirmForm.addEventListener('submit', (event) => {
+        if (isRefund) {
+          const recipientName = (recipientNameInput?.value || '').trim();
+          const recipientAccount = (recipientAccountInput?.value || '').trim();
+          if (!recipientName || !recipientAccount) {
+            event.preventDefault();
+            hint.textContent = 'Vui long nhap day du ten nguoi nhan va so tai khoan.';
+          }
         }
-        payload = JSON.stringify({ recipientName, recipientAccount });
-      }
-
-      btn.disabled = true;
-      try {
-        const res = await fetch('/api/session/' + encodeURIComponent(token) + '/confirm', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload,
-        });
-        if (!res.ok) throw new Error('confirm-failed');
-        btn.textContent = isRefund ? 'Da xac nhan tai khoan' : 'Da xac nhan';
-        hint.textContent = 'May tinh se tu dong cap nhat ket qua thanh cong.';
-      } catch (_e) {
-        btn.disabled = false;
-        hint.textContent = 'Khong gui duoc xac nhan. Vui long thu lai.';
-      }
-    });
+      });
+    }
   </script>
+</body>
+</html>`;
+}
+
+function renderSuccessPage(session) {
+  const amount = new Intl.NumberFormat('vi-VN').format(Math.round(session.amount || 0));
+  const title = session.type === 'refund' ? 'Hoan tien thanh cong' : 'Giao dich thanh cong';
+  const message = session.type === 'refund'
+    ? 'Giao dich hoan tien da duoc xac nhan va cap nhat len he thong.'
+    : 'Giao dich da duoc xac nhan va cap nhat len he thong.';
+
+  return `<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${title}</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: linear-gradient(180deg,#f8fbff,#eef2f8); min-height: 100vh; display:flex; align-items:center; justify-content:center; }
+    .card { width:min(92vw,460px); background:#fff; border-radius:22px; box-shadow:0 10px 32px rgba(20,48,90,.15); padding:28px; text-align:center; }
+    .h { margin:0 0 8px; font-size:42px; color:#133a67; font-weight:800; text-align:center; }
+    .sub { margin:0 0 20px; color:#5a6b82; font-size:18px; line-height:1.4; text-align:center; }
+    .row { display:flex; justify-content:space-between; border-bottom:1px solid #ebeff6; padding:10px 0; font-size:17px; color:#27425f; }
+    .ok { width:86px;height:86px;border-radius:43px;background:#16a34a;color:#fff;display:flex;align-items:center;justify-content:center;font-size:46px;font-weight:800;margin:0 auto 18px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="ok">✓</div>
+    <h1 class="h">${title}</h1>
+    <p class="sub">${message}</p>
+    <div class="row"><span>PNR</span><strong>${session.pnr || 'N/A'}</strong></div>
+    <div class="row"><span>Tong tien</span><strong>${amount} d</strong></div>
+    <p class="sub" style="margin-top:18px;margin-bottom:0;">Ban co the quay lai ung dung de xem trang thai da cap nhat.</p>
+  </div>
 </body>
 </html>`;
 }
@@ -202,6 +224,7 @@ const server = http.createServer((req, res) => {
           type: data.type || 'ticket',
           pnr: data.pnr,
           passenger: data.passenger || '',
+          phone: data.phone || '',
           amount: Number(data.amount || 0),
           confirmed: false,
           createdAt: Date.now(),
@@ -233,6 +256,10 @@ const server = http.createServer((req, res) => {
     sendJson(res, 200, {
       ok: true,
       token,
+      pnr: session.pnr || '',
+      passenger: session.passenger || '',
+      phone: session.phone || '',
+      amount: session.amount || 0,
       confirmed: session.confirmed,
       confirmedAt: session.confirmedAt,
     });
@@ -258,9 +285,18 @@ const server = http.createServer((req, res) => {
         try {
           payload = JSON.parse(body);
         } catch (_e) {
-          sendJson(res, 400, { ok: false, message: 'Invalid JSON' });
-          return;
+          try {
+            const params = new URLSearchParams(body);
+            payload = Object.fromEntries(params.entries());
+          } catch (__e) {
+            payload = {};
+          }
         }
+      }
+
+      // allow POST body to include pnr when session was created without pnr
+      if (payload.pnr && !session.pnr) {
+        session.pnr = String(payload.pnr || '').trim();
       }
 
       if (session.type === 'refund') {
@@ -278,13 +314,91 @@ const server = http.createServer((req, res) => {
       session.confirmedAt = Date.now();
       sessions.set(token, session);
 
-      sendJson(res, 200, { ok: true, token, confirmed: true });
+      // Notify backend to record payment and update booking status if possible
+      (async () => {
+        try {
+          const backendBase = (process.env.PAYMENT_CONFIRM_BACKEND || '').trim() || 'http://127.0.0.1:3000';
+          console.log('[payment-confirm-server] confirming token', token, 'pnr=', session.pnr, 'phone=', session.phone);
+
+          // If we don't have a PNR, try to lookup by phone if available
+          if (!session.pnr && session.phone) {
+            try {
+              const lookup = await fetch(`${backendBase}/api/bookings/lookup/${encodeURIComponent(session.phone)}`);
+              if (lookup.ok) {
+                const payload = await lookup.json();
+                const found = Array.isArray(payload?.data) && payload.data.length ? payload.data[0] : null;
+                if (found && found.bookingCode) {
+                  session.pnr = found.bookingCode;
+                  sessions.set(token, session);
+                  console.log('[payment-confirm-server] found booking by phone', session.pnr);
+                }
+              }
+            } catch (e) {
+              console.log('[payment-confirm-server] lookup by phone failed', e && e.message);
+            }
+          }
+
+          if (session.pnr) {
+            try {
+              const r1 = await fetch(`${backendBase}/api/payments/record`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ bookingCode: session.pnr, amount: session.amount || 0, method: 'QR' }),
+              });
+              console.log('[payment-confirm-server] record payment status', r1.status);
+            } catch (e) {
+              console.log('[payment-confirm-server] record payment error', e && e.message);
+            }
+
+            try {
+              const r2 = await fetch(`${backendBase}/api/bookings/${encodeURIComponent(session.pnr)}/status`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: 'paid' }),
+              });
+              console.log('[payment-confirm-server] update booking status', r2.status);
+            } catch (e) {
+              console.log('[payment-confirm-server] update booking error', e && e.message);
+            }
+            } else {
+              console.log('[payment-confirm-server] no pnr for token, skipping backend calls');
+            }
+        } catch (e) {
+          console.log('[payment-confirm-server] backend notification error', e && e.message);
+        }
+      })();
+
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderSuccessPage(session));
     });
     return;
   }
 
   if (req.method === 'GET' && url.pathname === '/confirm') {
     const token = url.searchParams.get('token') || '';
+
+    // Support legacy-style links that include raw payload/booking/amount
+    const payload = url.searchParams.get('payload') || '';
+    if (!token && payload) {
+      // Create a transient session and redirect to token-based confirm URL
+      const newToken = randomUUID();
+      const session = {
+        token: newToken,
+        type: url.searchParams.get('type') || 'ticket',
+        pnr: url.searchParams.get('booking') || '',
+        passenger: url.searchParams.get('passenger') || '',
+        amount: Number(url.searchParams.get('amount') || 0),
+        confirmed: false,
+        createdAt: Date.now(),
+        confirmedAt: null,
+      };
+      sessions.set(newToken, session);
+      const host = resolvePublicHost(req);
+      res.writeHead(302, { Location: `http://${host}/confirm?token=${encodeURIComponent(newToken)}` });
+      res.end();
+      return;
+    }
+
     const session = sessions.get(token);
 
     if (!session) {

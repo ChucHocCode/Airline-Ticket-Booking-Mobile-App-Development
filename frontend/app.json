@@ -9,6 +9,22 @@
     "web": {
       "bundler": "metro",
       "output": "single"
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Ứng dụng cần quyền truy cập camera để đăng nhập bằng Face ID."
+        }
+      ]
+    ],
+    "ios": {
+      "infoPlist": {
+        "NSCameraUsageDescription": "Ứng dụng cần quyền truy cập camera để đăng nhập bằng Face ID."
+      }
+    },
+    "android": {
+      "permissions": ["android.permission.CAMERA"]
     }
   }
 }

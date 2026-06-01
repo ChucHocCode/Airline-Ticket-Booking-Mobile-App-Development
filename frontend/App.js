@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import QRCode from 'react-native-qrcode-svg';
 import {
+  Platform,
   StatusBar,
   Text,
   TextInput,
@@ -10,9 +12,41 @@ import {
   Alert,
   Modal,
   StyleSheet,
+  Dimensions,
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import Constants from "expo-constants";
+import { fetchFlights, createBooking, createPaymentRecord, updateBookingStatus } from "./src/services/api";
+import { getSmartSuggestions, analyzeUserPreferences, predictPrice } from "./src/services/mlService";
 import ServicesHub from "./components/ServicesHub";
+import ChatWidget from "./components/ChatWidget";
+import FaceAuthModal, { biometricService } from "./components/FaceAuthModal";
+import { PricePredictionWidget, SmartSuggestionsWidget } from "./components/PricePredictionWidget";
+
+// Khi chạy trên điện thoại thật qua Expo Go, lấy IP laptop từ debuggerHost
+const _host =
+  Constants.expoGoConfig?.debuggerHost?.split(':')[0] ||
+  Constants.manifest?.debuggerHost?.split(':')[0] ||
+  null;
+const API_BASE_URL =
+  process.env.EXPO_PUBLIC_API_URL ||
+  (_host && _host !== 'localhost' && _host !== '127.0.0.1'
+    ? `http://${_host}:3000`
+    : Platform.select({
+        android: "http://10.0.2.2:3000",
+        ios: "http://localhost:3000",
+        default: "http://localhost:3000",
+      }));
+
+  const SCREEN_WIDTH = Dimensions.get("window").width;
+  const IS_SMALL_PHONE = SCREEN_WIDTH <= 375;
+  const PAGE_HORIZONTAL_PADDING = IS_SMALL_PHONE ? 14 : 16;
+  const OVERLAY_CARD_MAX_WIDTH = Math.min(SCREEN_WIDTH - 28, 380);
+  const WIDE_OVERLAY_CARD_MAX_WIDTH = Math.min(SCREEN_WIDTH - 28, 420);
+  const MENU_DRAWER_WIDTH = Math.min(SCREEN_WIDTH * 0.86, 340);
+  const HERO_DECOR_TOP_SIZE = IS_SMALL_PHONE ? 150 : 180;
+  const HERO_DECOR_BOTTOM_SIZE = IS_SMALL_PHONE ? 124 : 140;
 
 const tabs = ["Một chiều", "Khứ hồi"];
 
@@ -21,6 +55,44 @@ const SERVICE_SCREENS = {
   "ticket-status": "status",
   refund: "refundExchange",
 };
+
+// ── VietQR builder (EMVCo standard, CRC16/CCITT-FALSE) ────────────────────────
+function _crc16(str) {
+  let crc = 0xffff;
+  for (let i = 0; i < str.length; i++) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) {
+      crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function _tlv(id, value) {
+  return `${id}${String(value.length).padStart(2, '0')}${value}`;
+}
+function buildVietQR(bankBin, accountNo, amount, content) {
+  const bankInfo   = _tlv('00', bankBin) + _tlv('01', accountNo);
+  const merchant   = _tlv('00', 'A000000727') + _tlv('01', bankInfo) + _tlv('02', 'QRIBFTTA');
+  const additional = _tlv('05', content.slice(0, 25)); // max 25 chars per spec
+  let qr = _tlv('00', '01') + _tlv('01', '12') + _tlv('38', merchant)
+         + _tlv('53', '704');
+  if (amount > 0) qr += _tlv('54', String(Math.round(amount)));
+  qr += _tlv('58', 'VN') + _tlv('62', additional) + '6304';
+  return qr + _crc16(qr);
+}
+
+function FaceIdGlyph({ active = false, size = 1, compact = false }) {
+  return (
+    <View style={[styles.faceGlyph, active && styles.faceGlyphActive, compact && styles.faceGlyphCompact, { transform: [{ scale: size }] }]}>
+      <View style={[styles.faceGlyphFrame, active && styles.faceGlyphFrameActive]}>
+        <View style={[styles.faceGlyphEye, styles.faceGlyphEyeLeft, active && styles.faceGlyphEyeActive]} />
+        <View style={[styles.faceGlyphEye, styles.faceGlyphEyeRight, active && styles.faceGlyphEyeActive]} />
+        <View style={[styles.faceGlyphNose, active && styles.faceGlyphNoseActive]} />
+        <View style={[styles.faceGlyphMouth, active && styles.faceGlyphMouthActive]} />
+      </View>
+    </View>
+  );
+}
 
 const classOptions = [
   {
@@ -47,6 +119,7 @@ const menuDrawerItems = [
   { id: "ticket-status", icon: "◌", label: "Trạng thái vé" },
   { id: "refund", icon: "↺", label: "Hoàn/Đổi vé" },
   { id: "contact", icon: "☎", label: "Liên hệ" },
+  { id: "settings", icon: "⚙", label: "Cài đặt" },
 ];
 const discoverInspirationItems = [
   {
@@ -220,11 +293,14 @@ const priceMapByMonth = {
 // Tạo danh sách chuyến bay nổi bật mặc định
 
 
+const _initBase = new Date();
+_initBase.setDate(_initBase.getDate() + 1); // tomorrow — ensures fallback flights pass the 1-hour check
+const _initReturnDate = new Date(_initBase.getTime() + 5 * 24 * 60 * 60 * 1000);
 const initialSearch = {
   from: "TP HCM (SGN)",
   to: "Đà Nẵng (DAD)",
-  departDate: "21 thg 4 2026",
-  returnDate: "26 thg 4 2026",
+  departDate: `${_initBase.getDate()} thg ${_initBase.getMonth() + 1} ${_initBase.getFullYear()}`,
+  returnDate: `${_initReturnDate.getDate()} thg ${_initReturnDate.getMonth() + 1} ${_initReturnDate.getFullYear()}`,
   passengers: "1",
   classType: "Economy",
 };
@@ -505,9 +581,17 @@ function CounterCell({ icon, value }) {
   );
 }
 
-function SuggestionCard({ flight }) {
+function SuggestionCard({ flight, onPress }) {
   return (
-    <View style={styles.suggestionCard}>
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
+      style={({ pressed, hovered }) => [
+        styles.suggestionCard,
+        pressed && styles.suggestionCardPressed,
+        hovered && styles.suggestionCardHovered,
+      ]}
+    >
       <View style={styles.suggestionTopRow}>
         <Text style={styles.suggestionCode}>{flight.flightCode}</Text>
         <Text style={styles.suggestionPrice}>
@@ -522,7 +606,7 @@ function SuggestionCard({ flight }) {
         {flight.airline} · {flight.departureTime} - {flight.arrivalTime} · Còn{" "}
         {flight.seatsLeft} ghế
       </Text>
-    </View>
+    </Pressable>
   );
 }
 
@@ -548,7 +632,9 @@ function FlightResultCard({ flight, highlight }) {
     <View style={[styles.flightCard, highlight && styles.flightCardHighlight]}>
       {highlight ? (
         <View style={styles.flightCardBanner}>
-          <Text style={styles.flightCardBannerText}>Mừng đại lễ - Vé giảm đến 50%</Text>
+          <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightCardBannerText}>
+            Mừng đại lễ - Vé giảm đến 50%
+          </Text>
         </View>
       ) : null}
 
@@ -571,7 +657,7 @@ function FlightResultCard({ flight, highlight }) {
           </View>
 
           <View style={styles.flightPriceWrap}>
-            <Text style={styles.flightPriceValue}>
+            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightPriceValue}>
               {flight.price.toLocaleString("vi-VN")} VND
             </Text>
             <Text style={styles.flightPriceUnit}>/khách</Text>
@@ -585,9 +671,9 @@ function FlightResultCard({ flight, highlight }) {
 
         <View style={styles.flightTagRow}>
           {flight.hasPromo ? (
-            <Text style={styles.flightTagRed}>Ưu đãi mừng Đại Lễ</Text>
+            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightTagRed}>Ưu đãi mừng Đại Lễ</Text>
           ) : null}
-          <Text style={styles.flightTagBlue}>Mã mới TVLKBANMOI</Text>
+          <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightTagBlue}>Mã mới TVLKBANMOI</Text>
         </View>
       </View>
     </View>
@@ -605,12 +691,10 @@ function AppContent() {
   const [suggestions, setSuggestions] = useState(featuredFlights.slice(0, 3));
   const [searchResults, setSearchResults] = useState([]);
   const [hasSearched, setHasSearched] = useState(false);
-  const [filterModalVisible, setFilterModalVisible] = useState(false);
   const [selectedStopFilter, setSelectedStopFilter] = useState("any");
   const [selectedAirlines, setSelectedAirlines] = useState([]);
   const [promoOnly, setPromoOnly] = useState(false);
-  const [draftStopFilter, setDraftStopFilter] = useState("any");
-  const [draftSelectedAirlines, setDraftSelectedAirlines] = useState([]);
+  const [selectedPriceMax, setSelectedPriceMax] = useState(0);
   const [sortMode, setSortMode] = useState("lowest");
   const [loading, setLoading] = useState(false);
   const [promoIndex, setPromoIndex] = useState(2);
@@ -625,6 +709,7 @@ function AppContent() {
     child: 0,
     infant: 0,
   });
+  const [confirmedPassengerTypes, setConfirmedPassengerTypes] = useState({});
   const [passengerModalVisible, setPassengerModalVisible] = useState(false);
   const [classModalVisible, setClassModalVisible] = useState(false);
   const [draftClassType, setDraftClassType] = useState(initialSearch.classType);
@@ -642,9 +727,7 @@ function AppContent() {
   const [fareSelectionVisible, setFareSelectionVisible] = useState(false);
   const [selectedFareOption, setSelectedFareOption] = useState(null);
   const [travelerInfoVisible, setTravelerInfoVisible] = useState(false);
-  const [adultFormVisible, setAdultFormVisible] = useState(false);
-  const [genderPickerVisible, setGenderPickerVisible] = useState(false);
-  const [countryPickerVisible, setCountryPickerVisible] = useState(false);
+  const [travelerStep, setTravelerStep] = useState("list");
   const [countryKeyword, setCountryKeyword] = useState("");
   const [contactFormVisible, setContactFormVisible] = useState(false);
   const [menuDrawerVisible, setMenuDrawerVisible] = useState(false);
@@ -657,14 +740,14 @@ function AppContent() {
   const [authInlineError, setAuthInlineError] = useState("");
   const [registeredAccounts, setRegisteredAccounts] = useState([]);
   const [authenticatedUser, setAuthenticatedUser] = useState(null);
-  const [adultForm, setAdultForm] = useState({
-    gender: "",
-    lastName: "",
-    firstName: "",
-    birthday: "",
-    nationality: "",
-    idNumber: "",
-  });
+  const [appliedPromoCode, setAppliedPromoCode] = useState("");
+  const [collectedPromoCodes, setCollectedPromoCodes] = useState([]);
+  const [promoInput, setPromoInput] = useState("");
+  const [promoWalletVisible, setPromoWalletVisible] = useState(false);
+  const [passengerForms, setPassengerForms] = useState([
+    { gender: "", lastName: "", firstName: "", birthday: "", nationality: "", idNumber: "" },
+  ]);
+  const [activePassengerIndex, setActivePassengerIndex] = useState(0);
   const [contactForm, setContactForm] = useState({
     fullName: "",
     countryCode: "+84",
@@ -674,18 +757,46 @@ function AppContent() {
   const [selectedExtraBaggageKg, setSelectedExtraBaggageKg] = useState(0);
   const [seatFormVisible, setSeatFormVisible] = useState(false);
   const [activeSeatLeg, setActiveSeatLeg] = useState("depart");
-  const [draftSeatSelection, setDraftSeatSelection] = useState({
-    depart: "",
-    return: "",
-  });
-  const [confirmedSeatSelection, setConfirmedSeatSelection] = useState({
-    depart: "",
-    return: "",
-  });
+  const [draftSeatSelection, setDraftSeatSelection] = useState({ depart: [], return: [] });
+  const [confirmedSeatSelection, setConfirmedSeatSelection] = useState({ depart: [], return: [] });
   const [bookingInfoVisible, setBookingInfoVisible] = useState(false);
   const [bookingInfoTab, setBookingInfoTab] = useState("flight");
   const [authRequiredVisible, setAuthRequiredVisible] = useState(false);
   const [resumeBookingAfterLogin, setResumeBookingAfterLogin] = useState(false);
+  const [paymentSuccessVisible, setPaymentSuccessVisible] = useState(false);
+  const [paymentCountdown, setPaymentCountdown] = useState(3);
+  const [chatVisible, setChatVisible] = useState(false);
+  const [faceAuthVisible, setFaceAuthVisible] = useState(false);
+  const [faceAuthMode, setFaceAuthMode] = useState("login");
+  const [faceAuthResolve, setFaceAuthResolve] = useState(null);
+  const [priceWidgetFlight, setPriceWidgetFlight] = useState(null);
+  const [airlineForecastVisible, setAirlineForecastVisible] = useState(false);
+  const [bookingHistory, setBookingHistory] = useState([]);
+  const [mlSuggestions, setMlSuggestions] = useState([]);
+  const [userPrefs, setUserPrefs] = useState(null);
+  const [faceIdEnabled, setFaceIdEnabled] = useState(false);
+  const [faceIdPhone, setFaceIdPhone] = useState(null);
+  const [showFaceIdPrompt, setShowFaceIdPrompt] = useState(false);
+  const [faceIdPromptDismissedPhone, setFaceIdPromptDismissedPhone] = useState(null);
+  const [settingsVisible, setSettingsVisible] = useState(false);
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const isFaceIdEnabledForPhone = (phone) =>
+    Boolean(faceIdEnabled && faceIdPhone && phone && faceIdPhone === phone);
+  const navigationBackStackRef = useRef([]);
+  const pushBackAction = (action) => {
+    navigationBackStackRef.current.push(action);
+  };
+  const clearBackStack = () => {
+    navigationBackStackRef.current = [];
+  };
+  const goBackNavigation = () => {
+    const action = navigationBackStackRef.current.pop();
+    if (typeof action === "function") {
+      action();
+      return true;
+    }
+    return false;
+  };
   const [discoverSearchSubmitted, setDiscoverSearchSubmitted] = useState(false);
   const [discoverFrom, setDiscoverFrom] = useState("TP HCM (SGN)");
   const [discoverTo, setDiscoverTo] = useState("Đà Nẵng");
@@ -693,7 +804,76 @@ function AppContent() {
   const [discoverFocusedField, setDiscoverFocusedField] = useState(null);
   const discoverFromInputRef = useRef(null);
   const discoverToInputRef = useRef(null);
-  const [selectedSeatFee, setSelectedSeatFee] = useState(0);
+  const paymentCountdownRef = useRef(null);
+  const [paymentQRVisible, setPaymentQRVisible] = useState(false);
+  const [paymentTimerSeconds, setPaymentTimerSeconds] = useState(600);
+  const [paymentTimerExpired, setPaymentTimerExpired] = useState(false);
+  const [paymentSessionUrl, setPaymentSessionUrl] = useState('');
+  const paymentTimerRef2 = useRef(null);
+  async function createPaymentSession() {
+    setPaymentSessionUrl('');
+    try {
+      const gatewayBase = API_BASE_URL && API_BASE_URL.includes(':3000') ? API_BASE_URL.replace(':3000', ':8787') : API_BASE_URL;
+      const resp = await fetch(`${gatewayBase}/api/session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'ticket',
+          pnr: pendingBookingCode || '',
+          passenger: contactForm.fullName || authenticatedUser?.name || '',
+          phone: contactForm.phone || authenticatedUser?.phone || '',
+          amount: discountedBookingTotalPrice || 0,
+        }),
+      });
+      if (!resp.ok) return false;
+      const data = await resp.json();
+      if (data?.confirmUrl) {
+        setPaymentSessionUrl(data.confirmUrl);
+        return true;
+      }
+    } catch (e) {
+      // ignore
+    }
+    return false;
+  }
+  useEffect(() => {
+    if (!paymentSessionUrl) return;
+    let stopped = false;
+    const gatewayBase = API_BASE_URL && API_BASE_URL.includes(':3000') ? API_BASE_URL.replace(':3000', ':8787') : API_BASE_URL;
+    const token = (() => {
+      try { return new URL(paymentSessionUrl).searchParams.get('token'); } catch (e) { return null; }
+    })();
+    if (!token) return;
+    const poll = async () => {
+      try {
+        const res = await fetch(`${gatewayBase}/api/session/${encodeURIComponent(token)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data?.confirmed) {
+          const bookingCode = data.pnr || pendingBookingCode || '';
+          const amount = data.amount || discountedBookingTotalPrice || 0;
+          try {
+            if (bookingCode) await createPaymentRecord(bookingCode, amount, 'QR');
+            if (bookingCode) await updateBookingStatus(bookingCode, 'paid');
+          } catch (e) {
+            // ignore recording errors
+          }
+          if (!stopped) {
+            setPaymentSessionUrl('');
+            setPaymentQRVisible(false);
+            setPaymentSuccessVisible(true);
+            stopped = true;
+          }
+        }
+      } catch (e) {
+        // ignore
+      }
+    };
+    const id = setInterval(poll, 2000);
+    poll();
+    return () => { stopped = true; clearInterval(id); };
+  }, [paymentSessionUrl]);
+  // selectedSeatFee is derived from confirmedSeatSelection — see useMemo below
   const [statusMessage, setStatusMessage] = useState(
     "Sẵn sàng tìm chuyến bay phù hợp.",
   );
@@ -717,24 +897,14 @@ function AppContent() {
     return options.sort((a, b) => a.minPrice - b.minPrice);
   }, [searchResults]);
 
-  const filterCount = useMemo(() => {
-    let count = 0;
-    if (selectedStopFilter !== "any") {
-      count += 1;
-    }
-    if (selectedAirlines.length > 0) {
-      count += 1;
-    }
-    if (promoOnly) {
-      count += 1;
-    }
-    return count;
-  }, [selectedAirlines, selectedStopFilter, promoOnly]);
-
   const sortLabel = sortMode === "lowest" ? "Giá thấp nhất" : "Giá cao nhất";
   const isLoginMode = authMode === "login";
+  const isValidVNPhone = (phone) => {
+    const d = phone.replace(/\D/g, "");
+    return /^(0[35789]\d{8}|[35789]\d{8})$/.test(d);
+  };
   const isAuthSubmitEnabled =
-    authPhone.trim().length >= 8 && (isLoginMode || authName.trim().length >= 2);
+    isValidVNPhone(authPhone.trim()) && (isLoginMode || authName.trim().length >= 2);
   const authDisplayName =
     authenticatedUser?.name?.trim() ||
     (authenticatedUser?.phone ? `(+84) ${authenticatedUser.phone}` : "");
@@ -794,66 +964,177 @@ function AppContent() {
       ? selectedFarePackage.baggageKg + 10
       : selectedFarePackage.baggageKg;
   const totalCheckedBaggageKg = baseCheckedBaggageKg + selectedExtraBaggageKg;
+  const primaryPassengerForm = passengerForms[0] ?? {};
   const seatPassengerName =
-    [adultForm.lastName, adultForm.firstName].filter(Boolean).join(" ") ||
+    [primaryPassengerForm.lastName, primaryPassengerForm.firstName].filter(Boolean).join(" ") ||
     contactForm.fullName ||
-    "Vu Thi Hong";
-  const seatRows = useMemo(
-    () => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17],
-    [],
-  );
-  const seatColumnsLeft = ["A", "B", "C"];
-  const seatColumnsRight = ["D", "E", "F"];
+    authenticatedUser?.name ||
+    "";
+  const SEAT_CABINS = useMemo(() => [
+    {
+      id: 'first', name: 'Hạng nhất', shortFee: '+1.000K',
+      rows: [1, 2, 3, 4],
+      leftCols: ['A', 'B'], rightCols: ['C', 'D'],
+      fee: 1000000, accent: '#b45309', bg: '#fef9c3',
+    },
+    {
+      id: 'business', name: 'Thương gia', shortFee: '+500K',
+      rows: [5, 6, 7, 8, 9, 10, 11, 12],
+      leftCols: ['A', 'B', 'C'], rightCols: ['D', 'E', 'F'],
+      fee: 500000, accent: '#1d4ed8', bg: '#dbeafe',
+    },
+  ], []);
   const unavailableSeatSet = useMemo(
-    () => new Set(["1A", "1B", "1C", "1D", "1E", "1F", "2A", "2B", "2C", "2D", "2E", "2F", "3A", "3B", "3C", "3D", "3E", "3F"]),
+    () => new Set(['1A','2D','3B','3C','5A','6D','7B','8E','9C','10F']),
     [],
   );
   const isRoundTripSelected = selectedLegFlights.length === 2;
+  const _seatRequired = Math.max(1, passengerCounts.adult + passengerCounts.child);
   const seatSelectionCompleted =
     isRoundTripSelected
-      ? Boolean(confirmedSeatSelection.depart && confirmedSeatSelection.return)
-      : Boolean(confirmedSeatSelection.depart);
+      ? (confirmedSeatSelection.depart?.length ?? 0) >= _seatRequired && (confirmedSeatSelection.return?.length ?? 0) >= _seatRequired
+      : (confirmedSeatSelection.depart?.length ?? 0) >= _seatRequired;
   const activeSeatRoute =
     activeSeatLeg === "return" && selectedLegFlights[1]
       ? selectedLegFlights[1].flight
       : selectedLegFlights[0]?.flight;
+
+  const getSeatFee = (code) => {
+    const row = parseInt(code, 10);
+    if (row <= 4) return 1000000;  // Hạng nhất
+    if (row <= 12) return 500000;  // Thương gia
+    return 0;                      // Phổ thông
+  };
+  const selectedSeatFee = useMemo(() => {
+    const dFee = (confirmedSeatSelection.depart || []).reduce((s, c) => s + getSeatFee(c), 0);
+    const rFee = (confirmedSeatSelection.return  || []).reduce((s, c) => s + getSeatFee(c), 0);
+    return dFee + rFee;
+  }, [confirmedSeatSelection]);
+
   const travelerTotalPrice =
     (selectedFareOption?.totalPrice || selectedJourneyPricePerPassenger) +
     selectedBaggageAddOn.fee +
     selectedSeatFee;
   const insuranceFee = 196400;
   const bookingTotalPrice = travelerTotalPrice + insuranceFee;
+  const promoCatalog = [
+    {
+      code: 'GIAM80K',
+      title: 'Giảm 80K',
+      discountValue: 80000,
+      minSpend: 500000,
+      note: 'Áp dụng cho đơn từ 500.000 VND trở lên',
+    },
+    {
+      code: 'GIAM150K',
+      title: 'Giảm 150K',
+      discountValue: 150000,
+      minSpend: 1200000,
+      note: 'Áp dụng cho đơn từ 1.200.000 VND trở lên',
+    },
+    {
+      code: 'GIAM250K',
+      title: 'Giảm 250K',
+      discountValue: 250000,
+      minSpend: 2000000,
+      note: 'Áp dụng cho đơn từ 2.000.000 VND trở lên',
+    },
+  ];
+  const featuredPromo = promoCatalog[promoCatalog.length - 1];
+  const promoMap = useMemo(() => new Map(promoCatalog.map((promo) => [promo.code, promo])), []);
+  const getPromoByCode = (code) => promoMap.get(String(code || '').trim().toUpperCase()) || null;
+  const activePromoDetails = getPromoByCode(appliedPromoCode);
+  const promoApplied = !!activePromoDetails && collectedPromoCodes.includes(activePromoDetails.code) && bookingTotalPrice >= activePromoDetails.minSpend;
+  const promoDiscountAmount = promoApplied ? activePromoDetails.discountValue : 0;
+  const discountedBookingTotalPrice = Math.max(0, bookingTotalPrice - promoDiscountAmount);
+  const collectedPromoDetails = collectedPromoCodes.map((code) => getPromoByCode(code)).filter(Boolean);
+  const applicableCollectedPromos = collectedPromoDetails.filter((promo) => bookingTotalPrice >= promo.minSpend);
+  const applyPromoByCode = (rawCode) => {
+    const code = String(rawCode || '').trim().toUpperCase();
+    if (!code) {
+      setAppliedPromoCode('');
+      setStatusMessage('Vui lòng nhập hoặc chọn một mã giảm giá trước khi áp dụng.');
+      return false;
+    }
+
+    const promo = getPromoByCode(code);
+    if (!promo) {
+      setAppliedPromoCode('');
+      setStatusMessage('Mã không hợp lệ hoặc chưa thu thập.');
+      return false;
+    }
+    if (!collectedPromoCodes.includes(promo.code)) {
+      setAppliedPromoCode('');
+      setStatusMessage(`Bạn cần thu mã ${promo.code} vào ví trước.`);
+      return false;
+    }
+    if (bookingTotalPrice < promo.minSpend) {
+      setAppliedPromoCode('');
+      setStatusMessage(`Đơn hàng cần tối thiểu ${promo.minSpend.toLocaleString('vi-VN')} VND để dùng mã ${promo.code}.`);
+      return false;
+    }
+    setAppliedPromoCode(promo.code);
+    setPromoInput(promo.code);
+    setStatusMessage(`Đã áp dụng mã ${promo.code} - giảm ${promo.discountValue.toLocaleString('vi-VN')} VND.`);
+    return true;
+  };
   const primaryTravelerName =
-    [adultForm.lastName, adultForm.firstName].filter(Boolean).join(" ") ||
-    "Vu Thi Hong";
+    [primaryPassengerForm.lastName, primaryPassengerForm.firstName].filter(Boolean).join(" ");
+
+  // Persist collected promo codes and applied promo to AsyncStorage
+  useEffect(() => {
+    let mounted = true;
+    const loadPromos = async () => {
+      try {
+        const saved = await AsyncStorage.getItem("collectedPromoCodes");
+        const applied = await AsyncStorage.getItem("appliedPromoCode");
+        if (!mounted) return;
+        if (saved) {
+          try {
+            const parsed = JSON.parse(saved);
+            if (Array.isArray(parsed)) setCollectedPromoCodes(parsed);
+          } catch (e) {
+            // ignore parse error
+          }
+        }
+        if (applied) setAppliedPromoCode(applied);
+      } catch (err) {
+        // ignore storage errors but log
+        console.warn('Failed to load promos', err);
+      }
+    };
+    loadPromos();
+    return () => { mounted = false; };
+  }, []);
+
+  useEffect(() => {
+    AsyncStorage.setItem("collectedPromoCodes", JSON.stringify(collectedPromoCodes)).catch(() => {});
+  }, [collectedPromoCodes]);
+
+  useEffect(() => {
+    if (appliedPromoCode) AsyncStorage.setItem("appliedPromoCode", appliedPromoCode).catch(() => {});
+    else AsyncStorage.removeItem("appliedPromoCode").catch(() => {});
+  }, [appliedPromoCode]);
   const selectablePassengerTotal = passengerCounts.adult + passengerCounts.child;
   const travelerItems = useMemo(() => {
     const items = [];
-    const adultPrimaryName =
-      [adultForm.lastName, adultForm.firstName].filter(Boolean).join(" ") ||
-      "Vu Thi Hong";
+    const emptyForm = { gender: "", lastName: "", firstName: "", birthday: "", nationality: "", idNumber: "" };
 
     for (let i = 0; i < passengerCounts.adult; i += 1) {
-      items.push({
-        id: `adult-${i + 1}`,
-        label:
-          i === 0
-            ? adultPrimaryName
-            : `Người lớn ${i + 1}`,
-        type: "adult",
-      });
+      const form = passengerForms[i] ?? emptyForm;
+      const name = [form.lastName, form.firstName].filter(Boolean).join(" ") || `Người lớn ${i + 1}`;
+      items.push({ id: `adult-${i + 1}`, label: name, type: "adult", index: i });
     }
 
     for (let i = 0; i < passengerCounts.child; i += 1) {
-      items.push({
-        id: `child-${i + 1}`,
-        label: `Trẻ em ${i + 1}`,
-        type: "child",
-      });
+      const formIndex = passengerCounts.adult + i;
+      const form = passengerForms[formIndex] ?? emptyForm;
+      const name = [form.lastName, form.firstName].filter(Boolean).join(" ") || `Trẻ em ${i + 1}`;
+      items.push({ id: `child-${i + 1}`, label: name, type: "child", index: formIndex });
     }
 
     return items;
-  }, [adultForm.firstName, adultForm.lastName, passengerCounts.adult, passengerCounts.child]);
+  }, [passengerForms, passengerCounts.adult, passengerCounts.child]);
   const filteredCountries = useMemo(() => {
     const keyword = normalizeText(countryKeyword);
     return countryOptions.filter((item) =>
@@ -886,6 +1167,10 @@ function AppContent() {
       nextResults = nextResults.filter((item) => Boolean(item.hasPromo));
     }
 
+    if (selectedPriceMax > 0) {
+      nextResults = nextResults.filter((item) => item.price <= selectedPriceMax);
+    }
+
     if (sortMode === "lowest") {
       nextResults.sort((a, b) => a.price - b.price);
     }
@@ -901,13 +1186,15 @@ function AppContent() {
     selectedAirlines,
     promoOnly,
     sortMode,
+    selectedPriceMax,
   ]);
 
   const resultDateTabs = useMemo(() => {
+    const _today = new Date();
     const parts = parseDateParts(listDate) || {
-      day: 21,
-      month: 4,
-      year: 2026,
+      day: _today.getDate(),
+      month: _today.getMonth() + 1,
+      year: _today.getFullYear(),
     };
 
     return Array.from({ length: 4 }).map((_, index) => {
@@ -1011,14 +1298,143 @@ function AppContent() {
   }, []);
 
   useEffect(() => {
+    const loadAuthState = async () => {
+      try {
+        const storedAccounts = await AsyncStorage.getItem("registeredAccounts");
+        const storedUser = await AsyncStorage.getItem("authenticatedUser");
+        const storedHistory = await AsyncStorage.getItem("bookingHistory");
+        if (storedAccounts) setRegisteredAccounts(JSON.parse(storedAccounts));
+        if (storedUser) {
+          const user = JSON.parse(storedUser);
+          setAuthenticatedUser(user);
+          setContactForm((current) => ({
+            ...current,
+            fullName: user.name || current.fullName,
+            phone: user.phone || current.phone,
+            email: user.email || current.email,
+          }));
+        }
+        if (storedHistory) {
+          const hist = JSON.parse(storedHistory);
+          setBookingHistory(hist);
+        }
+        const dismissedFacePromptPhone = await AsyncStorage.getItem("faceId_promptDismissed_phone");
+        if (dismissedFacePromptPhone) {
+          setFaceIdPromptDismissedPhone(dismissedFacePromptPhone);
+        }
+        // Load face ID status
+        const { enabled, phone } = await biometricService.getStatus();
+        setFaceIdEnabled(enabled);
+        setFaceIdPhone(phone);
+        // Check hardware availability
+        const available = await biometricService.isAvailable();
+        setBiometricAvailable(available);
+      } catch (_) {}
+    };
+    loadAuthState();
+  }, []);
+
+  useEffect(() => {
+    AsyncStorage.setItem(
+      "registeredAccounts",
+      JSON.stringify(registeredAccounts),
+    ).catch(() => {});
+  }, [registeredAccounts]);
+
+  useEffect(() => {
+    if (authenticatedUser) {
+      AsyncStorage.setItem(
+        "authenticatedUser",
+        JSON.stringify(authenticatedUser),
+      ).catch(() => {});
+    } else {
+      AsyncStorage.removeItem("authenticatedUser").catch(() => {});
+    }
+  }, [authenticatedUser]);
+
+  useEffect(() => {
+    if (faceIdPromptDismissedPhone) {
+      AsyncStorage.setItem("faceId_promptDismissed_phone", faceIdPromptDismissedPhone).catch(() => {});
+    } else {
+      AsyncStorage.removeItem("faceId_promptDismissed_phone").catch(() => {});
+    }
+  }, [faceIdPromptDismissedPhone]);
+
+  useEffect(() => {
     if (!resumeBookingAfterLogin || !authenticatedUser || authModalVisible) {
       return;
     }
 
     setTravelerInfoVisible(true);
-    openBookingInfoModal();
+    setTravelerStep("list");
     setResumeBookingAfterLogin(false);
   }, [authenticatedUser, authModalVisible, resumeBookingAfterLogin]);
+
+  useEffect(() => {
+    AsyncStorage.setItem("bookingHistory", JSON.stringify(bookingHistory)).catch(() => {});
+    if (bookingHistory.length > 0) {
+      const prefs = analyzeUserPreferences(bookingHistory);
+      setUserPrefs(prefs);
+      const scored = getSmartSuggestions(bookingHistory, featuredFlights, search);
+      setMlSuggestions(scored);
+    }
+  }, [bookingHistory]);
+
+  // Load previously saved contact form (if user saved earlier)
+  useEffect(() => {
+    AsyncStorage.getItem('contactForm').then((raw) => {
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed) setContactForm((current) => ({ ...current, ...parsed }));
+      } catch (e) {}
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const ensureForms = async () => {
+      const total = Math.max(1, passengerCounts.adult + passengerCounts.child);
+      const emptyForm = { gender: "", lastName: "", firstName: "", birthday: "", nationality: "", idNumber: "" };
+      // Try load stored forms
+      try {
+        const raw = await AsyncStorage.getItem('passengerForms');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const arr = [...parsed];
+            while (arr.length < total) arr.push({ ...emptyForm });
+            setPassengerForms(arr.slice(0, total));
+            return;
+          }
+        }
+      } catch (e) {}
+      // fallback: build from current state
+      setPassengerForms((current) => {
+        const arr = [...current];
+        while (arr.length < total) arr.push({ ...emptyForm });
+        return arr.slice(0, total);
+      });
+    };
+    ensureForms();
+  }, [passengerCounts.adult, passengerCounts.child]);
+
+  // Persist passenger forms so nationality selection is not lost on navigation/reload
+  useEffect(() => {
+    AsyncStorage.setItem('passengerForms', JSON.stringify(passengerForms)).catch(() => {});
+  }, [passengerForms]);
+
+  // Load saved passenger forms on mount (if any)
+  useEffect(() => {
+    AsyncStorage.getItem('passengerForms').then((raw) => {
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setPassengerForms(parsed);
+        }
+      } catch (e) {}
+    }).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (fareSelectionVisible && farePackages && farePackages.length > 0) {
@@ -1163,11 +1579,18 @@ function AppContent() {
   };
 
   const openPassengerModal = () => {
+    pushBackAction(() => {
+      setPassengerModalVisible(false);
+    });
     setDraftPassengerCounts(passengerCounts);
     setPassengerModalVisible(true);
   };
 
   const closePassengerModal = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setPassengerModalVisible(false);
   };
 
@@ -1181,6 +1604,7 @@ function AppContent() {
 
   const confirmPassengerCounts = () => {
     setPassengerCounts(draftPassengerCounts);
+    navigationBackStackRef.current.pop();
     const total =
       draftPassengerCounts.adult +
       draftPassengerCounts.child +
@@ -1188,25 +1612,36 @@ function AppContent() {
 
     setSearch((current) => ({ ...current, passengers: String(total) }));
     setStatusMessage(`Đã cập nhật hành khách: ${total} khách.`);
-    closePassengerModal();
+    setPassengerModalVisible(false);
   };
 
   const openClassModal = () => {
+    pushBackAction(() => {
+      setClassModalVisible(false);
+    });
     setDraftClassType(search.classType);
     setClassModalVisible(true);
   };
 
   const closeClassModal = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setClassModalVisible(false);
   };
 
   const confirmClassType = () => {
     setSearch((current) => ({ ...current, classType: draftClassType }));
+    navigationBackStackRef.current.pop();
     setStatusMessage(`Đã chọn hạng ghế: ${draftClassType}.`);
-    closeClassModal();
+    setClassModalVisible(false);
   };
 
   const openDateModal = (key) => {
+    pushBackAction(() => {
+      setDateModalVisible(false);
+    });
     setActiveDateField(key);
     setDraftDateValue(search[key]);
     setDatePickerTab("calendar");
@@ -1214,6 +1649,10 @@ function AppContent() {
   };
 
   const closeDateModal = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setDateModalVisible(false);
   };
 
@@ -1239,7 +1678,8 @@ function AppContent() {
         ? `Đã chọn ngày đi: ${draftDateValue}`
         : `Đã chọn ngày về: ${draftDateValue}`,
     );
-    closeDateModal();
+    navigationBackStackRef.current.pop();
+    setDateModalVisible(false);
   };
 
   const formatCalendarBoxLabel = (label) => {
@@ -1350,6 +1790,13 @@ function AppContent() {
       return;
     }
 
+    pushBackAction(() => {
+      setFlightListVisible(false);
+      setFareSelectionVisible(false);
+      setRoundTripStep("depart");
+      setSelectedDepartFlight(null);
+      setSelectedReturnFlight(null);
+    });
     setRoundTripStep("depart");
     setSelectedDepartFlight(null);
     setSelectedReturnFlight(null);
@@ -1361,6 +1808,10 @@ function AppContent() {
   };
 
   const closeFlightListPage = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     if (isRoundTripFlow && roundTripStep === "return") {
       setRoundTripStep("depart");
       runFlightSearch(search, true);
@@ -1375,6 +1826,10 @@ function AppContent() {
   };
 
   const closeFareSelectionPage = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setFareSelectionVisible(false);
     setSelectedFareOption(null);
     setFlightListVisible(true);
@@ -1382,52 +1837,99 @@ function AppContent() {
   };
 
   const openTravelerInfoPage = () => {
-    console.log('[DEBUG] openTravelerInfoPage called, selectedFareOption:', selectedFareOption);
     if (!selectedFareOption) {
-      console.log('[DEBUG] No fare option selected, blocking navigation');
       setStatusMessage("Vui lòng chọn loại vé để tiếp tục.");
       return;
     }
-    console.log('[DEBUG] Navigating to traveler info page');
+
+    pushBackAction(() => {
+      setTravelerInfoVisible(false);
+      setFareSelectionVisible(true);
+      setTravelerStep("list");
+    });
     setFareSelectionVisible(false);
     setTravelerInfoVisible(true);
   };
 
   const closeTravelerInfoPage = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
+    if (travelerStep === "gender" || travelerStep === "country") {
+      setTravelerStep("form");
+      return;
+    }
+    if (travelerStep === "form") {
+      setTravelerStep("list");
+      return;
+    }
     setTravelerInfoVisible(false);
+    setTravelerStep("list");
     setFareSelectionVisible(true);
     setStatusMessage("Đã quay lại chọn hạng vé.");
   };
 
   const openBookingInfoModal = () => {
+    pushBackAction(() => {
+      setBookingInfoVisible(false);
+      setTravelerInfoVisible(true);
+    });
     setBookingInfoTab("flight");
     setBookingInfoVisible(true);
   };
 
   const closeBookingInfoModal = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setBookingInfoVisible(false);
   };
 
   const backToTravelerFromBooking = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setBookingInfoVisible(false);
     setTravelerInfoVisible(true);
   };
 
   const handleTravelerContinue = () => {
-    console.log('[DEBUG] handleTravelerContinue called, authenticatedUser:', authenticatedUser ? authenticatedUser.email || 'logged in' : null);
     if (!authenticatedUser) {
-      console.log('[DEBUG] Not logged in — showing auth required modal');
       setAuthRequiredVisible(true);
       setStatusMessage("Vui lòng đăng nhập để tiếp tục đặt vé.");
       return;
     }
 
-    console.log('[DEBUG] Opening booking info modal');
+    const primaryForm = passengerForms[0] || {};
+    if (!primaryForm.lastName?.trim() || !primaryForm.firstName?.trim()) {
+      setTravelerStep("form");
+      setActivePassengerIndex(0);
+      setStatusMessage("Vui lòng nhập đầy đủ họ và tên hành khách chính.");
+      return;
+    }
+
+    const hasContactInfo = Boolean(contactForm.fullName?.trim() && contactForm.phone?.trim());
+    const hasValidPhone = isValidVNPhone(contactForm.phone.trim());
+
+    if (!hasContactInfo || !hasValidPhone || !seatSelectionCompleted) {
+      Alert.alert(
+        "Thiếu thông tin",
+        "Vui lòng điền đầy đủ Thông tin hành khách và Thông tin liên hệ trước khi tiếp tục!",
+      );
+      return;
+    }
+
     setTravelerInfoVisible(false);
     openBookingInfoModal();
   };
 
   const handleDiscoverSearch = () => {
+    pushBackAction(() => {
+      setDiscoverSearchSubmitted(false);
+    });
     setSearch((current) => ({
       ...current,
       from: discoverFrom,
@@ -1466,6 +1968,10 @@ function AppContent() {
   };
 
   const handleDiscoverBack = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setDiscoverSearchSubmitted(false);
     setActiveBottomTab("search");
   };
@@ -1483,48 +1989,97 @@ function AppContent() {
   };
 
   const openContactForm = () => {
+    pushBackAction(() => {
+      setContactFormVisible(false);
+    });
     setContactFormVisible(true);
   };
 
   const closeContactForm = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setContactFormVisible(false);
   };
 
   const openMenuDrawer = () => {
+    pushBackAction(() => {
+      setMenuDrawerVisible(false);
+    });
     setMenuDrawerVisible(true);
   };
 
   const closeMenuDrawer = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setMenuDrawerVisible(false);
+  };
+
+  const openSettingsPage = () => {
+    pushBackAction(() => {
+      setSettingsVisible(false);
+    });
+    setSettingsVisible(true);
+  };
+
+  const closeSettingsPage = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
+    setSettingsVisible(false);
   };
 
   const logoutAccount = () => {
     setAuthenticatedUser(null);
+    setContactForm({ fullName: "", countryCode: "+84", phone: "", email: "" });
+    clearBackStack();
     setMenuDrawerVisible(false);
+    setSettingsVisible(false);
     setStatusMessage("Đã đăng xuất khỏi tài khoản hiện tại.");
   };
 
   const openLanguagePicker = () => {
+    pushBackAction(() => {
+      setLanguagePickerVisible(false);
+    });
     setLanguagePickerVisible(true);
   };
 
   const closeLanguagePicker = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setLanguagePickerVisible(false);
   };
 
   const selectLanguageOption = (code, label) => {
     setSelectedLanguage(code);
+    navigationBackStackRef.current.pop();
     setLanguagePickerVisible(false);
     setStatusMessage(`Đã đổi ngôn ngữ: ${label}.`);
   };
 
   const openAuthModal = (mode = "login") => {
+    pushBackAction(() => {
+      setAuthModalVisible(false);
+      setResumeBookingAfterLogin(false);
+      setAuthInlineError("");
+    });
     setAuthMode(mode);
     setAuthInlineError("");
     setAuthModalVisible(true);
   };
 
   const closeAuthModal = () => {
+    if (goBackNavigation()) {
+      return;
+    }
+
     setAuthModalVisible(false);
     setResumeBookingAfterLogin(false);
     setAuthInlineError("");
@@ -1553,10 +2108,19 @@ function AppContent() {
       }
 
       setAuthenticatedUser(existingAccount);
-      setStatusMessage(
-        `Đăng nhập thành công với tài khoản (+84) ${existingAccount.phone}.`,
-      );
+      setContactForm((current) => ({
+        ...current,
+        fullName: existingAccount.name || current.fullName,
+        phone: existingAccount.phone || current.phone,
+      }));
+      navigationBackStackRef.current.pop();
       setAuthModalVisible(false);
+      // Hiện prompt FaceID nếu account này chưa được bật và chưa bị bỏ qua
+      if (!isFaceIdEnabledForPhone(existingAccount.phone) && faceIdPromptDismissedPhone !== existingAccount.phone) {
+        biometricService.isAvailable().then((ok) => {
+          if (ok) setShowFaceIdPrompt(true);
+        });
+      }
       return;
     }
 
@@ -1574,15 +2138,17 @@ function AppContent() {
       return [...current, nextAccount];
     });
 
+    // After registering, keep account saved but do not auto-login.
     setStatusMessage(
       existingAccount
-        ? `Đã cập nhật thông tin tài khoản (+84) ${normalizedPhone}.`
-        : `Đã tạo tài khoản mới cho số ${normalizedPhone}.`,
+        ? `Đã cập nhật tài khoản (+84) ${normalizedPhone}. Vui lòng đăng nhập.`
+        : `Đăng ký thành công! Vui lòng đăng nhập bằng số (+84) ${normalizedPhone}.`,
     );
-    setAuthMode("login");
-    setAuthName("");
+    // Pre-fill login phone and show login modal
     setAuthPhone(normalizedPhone);
-    setAuthModalVisible(false);
+    setAuthName("");
+    setAuthMode("login");
+    setAuthModalVisible(true);
   };
 
   const updateContactFormField = (key, value) => {
@@ -1590,56 +2156,136 @@ function AppContent() {
   };
 
   const saveContactForm = () => {
+    if (!contactForm.fullName?.trim()) {
+      setStatusMessage("Vui lòng nhập họ và tên người liên hệ.");
+      return;
+    }
+    if (!contactForm.phone?.trim() || !isValidVNPhone(contactForm.phone.trim())) {
+      setStatusMessage("Số điện thoại không hợp lệ. Vui lòng nhập đúng định dạng (VD: 0912345678).");
+      return;
+    }
+    // persist contact info
+    AsyncStorage.setItem('contactForm', JSON.stringify(contactForm)).catch(() => {});
+    navigationBackStackRef.current.pop();
     setContactFormVisible(false);
     setStatusMessage("Đã lưu thông tin liên hệ.");
   };
 
   const openSeatForm = () => {
+    pushBackAction(() => {
+      setSeatFormVisible(false);
+      setTravelerInfoVisible(true);
+    });
     setDraftSeatSelection(confirmedSeatSelection);
     setActiveSeatLeg("depart");
+    setTravelerInfoVisible(false);
     setSeatFormVisible(true);
   };
 
   const closeSeatForm = () => {
     setSeatFormVisible(false);
+    setTravelerInfoVisible(true);
   };
 
-  const openAdultPassengerForm = () => {
-    setAdultFormVisible(true);
+  const openAdultPassengerForm = (index = 0) => {
+    setActivePassengerIndex(index);
+    setTravelerStep("form");
   };
 
   const closeAdultPassengerForm = () => {
-    setAdultFormVisible(false);
+    setTravelerStep("list");
   };
 
-  const updateAdultFormField = (key, value) => {
-    setAdultForm((current) => ({ ...current, [key]: value }));
+  const formatBirthday = (raw) => {
+    const digits = raw.replace(/\D/g, '').slice(0, 8);
+    let out = '';
+    if (digits.length > 0) out = digits.slice(0, 2);
+    if (digits.length > 2) out += '/' + digits.slice(2, 4);
+    if (digits.length > 4) out += '/' + digits.slice(4, 8);
+    return out;
+  };
+
+  const updateAdultFormField = (key, rawValue) => {
+    const value = key === 'birthday' ? formatBirthday(rawValue) : rawValue;
+    setPassengerForms((current) => {
+      const arr = [...current];
+      const prev = arr[activePassengerIndex] || {};
+      arr[activePassengerIndex] = { ...prev, [key]: value };
+
+      // When birthday complete (10 chars DD/MM/YYYY), validate age vs passenger type
+      if (key === 'birthday' && value.length === 10) {
+        const parts = value.split('/');
+        if (parts.length === 3 && parts[2].length === 4) {
+          const d = parseInt(parts[0], 10);
+          const m = parseInt(parts[1], 10) - 1;
+          const y = parseInt(parts[2], 10);
+          const now = new Date();
+          const curYear = now.getFullYear();
+          const dob = new Date(y, m, d);
+          if (
+            y >= curYear - 100 && dob <= now &&
+            dob.getDate() === d && dob.getMonth() === m && dob.getFullYear() === y
+          ) {
+            let age = curYear - y;
+            if (now.getMonth() < m || (now.getMonth() === m && now.getDate() < d)) age--;
+            const expectedType = age >= 12 ? 'adult' : age >= 2 ? 'child' : 'infant';
+            const actualType = activePassengerIndex < passengerCounts.adult ? 'adult' : 'child';
+            if (expectedType !== actualType && expectedType !== 'infant') {
+              setStatusMessage(
+                `Tuổi hành khách (${age} tuổi) không khớp loại vé (${actualType === 'adult' ? 'Người lớn' : 'Trẻ em'}). Vui lòng kiểm tra lại.`
+              );
+            } else if (expectedType === 'infant') {
+              setStatusMessage('Hành khách dưới 2 tuổi được tính là em bé (không có ghế riêng).');
+            } else {
+              setConfirmedPassengerTypes(prev => ({ ...prev, [activePassengerIndex]: expectedType }));
+              setStatusMessage(`Đã xác nhận: ${expectedType === 'adult' ? 'Người lớn' : 'Trẻ em'} (${age} tuổi).`);
+            }
+          }
+        }
+      }
+      return arr;
+    });
+    // persist immediately when nationality changes to avoid losing selection on navigation
+    if (key === 'nationality') {
+      setTimeout(() => {
+        AsyncStorage.getItem('passengerForms').then((raw) => {
+          try {
+            const cur = raw ? JSON.parse(raw) : null;
+            const arr = Array.isArray(cur) ? [...cur] : [];
+            while (arr.length <= activePassengerIndex) arr.push({ gender: '', lastName: '', firstName: '', birthday: '', nationality: '', idNumber: '' });
+            arr[activePassengerIndex] = { ...(arr[activePassengerIndex] || {}), nationality: value };
+            AsyncStorage.setItem('passengerForms', JSON.stringify(arr)).catch(() => {});
+          } catch (e) {}
+        }).catch(() => {});
+      }, 50);
+    }
   };
 
   const openGenderPicker = () => {
-    setGenderPickerVisible(true);
+    setTravelerStep("gender");
   };
 
   const closeGenderPicker = () => {
-    setGenderPickerVisible(false);
+    setTravelerStep("form");
   };
 
   const selectGender = (value) => {
     updateAdultFormField("gender", value);
+    setTravelerStep("form");
   };
 
   const openCountryPicker = () => {
     setCountryKeyword("");
-    setCountryPickerVisible(true);
+    setTravelerStep("country");
   };
 
   const closeCountryPicker = () => {
-    setCountryPickerVisible(false);
+    setTravelerStep("form");
   };
 
   const selectCountry = (value) => {
     updateAdultFormField("nationality", value);
-    setCountryPickerVisible(false);
+    setTravelerStep("form");
   };
 
   const selectExtraBaggage = (kg) => {
@@ -1650,73 +2296,150 @@ function AppContent() {
     );
   };
 
-  const selectSeat = (seatCode) => {
-    if (unavailableSeatSet.has(seatCode)) {
-      return;
+  const selectSeat = (seatCode, cabin) => {
+    if (unavailableSeatSet.has(seatCode)) return;
+    const current = draftSeatSelection[activeSeatLeg] || [];
+    if (current.includes(seatCode)) {
+      setDraftSeatSelection((prev) => ({
+        ...prev,
+        [activeSeatLeg]: prev[activeSeatLeg].filter((s) => s !== seatCode),
+      }));
+      setStatusMessage(`Đã bỏ chọn ghế ${seatCode}.`);
+    } else if (current.length >= selectablePassengerTotal) {
+      setStatusMessage(`Đã chọn đủ ${selectablePassengerTotal} ghế. Bỏ chọn một ghế để thay đổi.`);
+    } else {
+      setDraftSeatSelection((prev) => ({
+        ...prev,
+        [activeSeatLeg]: [...(prev[activeSeatLeg] || []), seatCode],
+      }));
+      const legLabel = activeSeatLeg === "return" ? "về" : "đi";
+      setStatusMessage(`Đã chọn ghế ${seatCode} (${cabin?.name || ''}) · chiều ${legLabel}.`);
     }
-
-    const currentLegSeat = draftSeatSelection[activeSeatLeg] || "";
-    const nextCode = currentLegSeat === seatCode ? "" : seatCode;
-
-    setDraftSeatSelection((current) => ({
-      ...current,
-      [activeSeatLeg]: nextCode,
-    }));
-    setSelectedSeatFee(0);
-    setStatusMessage(
-      nextCode
-        ? `Đã chọn ghế ${nextCode} cho chiều ${activeSeatLeg === "return" ? "về" : "đi"}.`
-        : "Đã bỏ chọn ghế.",
-    );
   };
 
   const saveSeatSelection = () => {
+    const legSeats = draftSeatSelection[activeSeatLeg] || [];
+    if (legSeats.length > 0 && legSeats.length < selectablePassengerTotal) {
+      setStatusMessage(`Cần chọn đủ ${selectablePassengerTotal} ghế (đang chọn ${legSeats.length}). Bỏ chọn hết hoặc chọn thêm.`);
+      return;
+    }
+    navigationBackStackRef.current.pop();
     setConfirmedSeatSelection(draftSeatSelection);
     setSeatFormVisible(false);
-    const summary = isRoundTripSelected
-      ? `đi ${draftSeatSelection.depart || "-"}, về ${draftSeatSelection.return || "-"}`
-      : `${draftSeatSelection.depart || "-"}`;
+    setTravelerInfoVisible(true);
+    const departStr = (draftSeatSelection.depart || []).join(', ') || '-';
+    const returnStr = (draftSeatSelection.return || []).join(', ') || '-';
     setStatusMessage(
       isRoundTripSelected
-        ? `Đã lưu ghế khứ hồi: ${summary}.`
-        : draftSeatSelection.depart
-          ? `Đã lưu ghế ${draftSeatSelection.depart}.`
-        : "Đã lưu lựa chọn ghế mặc định.",
+        ? `Đã lưu ghế: đi ${departStr}, về ${returnStr}.`
+        : (draftSeatSelection.depart?.length ?? 0) > 0
+          ? `Đã lưu ghế ${departStr}.`
+          : 'Đã lưu lựa chọn ghế mặc định.',
     );
+  };
+
+  const resetToHome = () => {
+    clearBackStack();
+    if (paymentCountdownRef.current) {
+      clearInterval(paymentCountdownRef.current);
+      paymentCountdownRef.current = null;
+    }
+    if (paymentTimerRef2.current) {
+      clearInterval(paymentTimerRef2.current);
+      paymentTimerRef2.current = null;
+    }
+    setPaymentQRVisible(false);
+    setPaymentTimerExpired(false);
+    setPaymentTimerSeconds(600);
+    setBookingInfoVisible(false);
+    setTravelerInfoVisible(false);
+    setFareSelectionVisible(false);
+    setFlightListVisible(false);
+    setSeatFormVisible(false);
+    setContactFormVisible(false);
+    setPaymentSuccessVisible(false);
+    setTravelerStep("list");
+    setSelectedDepartFlight(null);
+    setSelectedReturnFlight(null);
+    setPassengerForms([{ gender: "", lastName: "", firstName: "", birthday: "", nationality: "", idNumber: "" }]);
+    setSelectedFareOption({ fareLabel: "", optionType: "none", totalPrice: 0 });
+    setConfirmedSeatSelection({ depart: [], return: [] });
   };
 
   const handlePayment = async () => {
     try {
-      setStatusMessage("Đang xử lý thanh toán...");
-      const bookingData = {
-        flights: selectedLegFlights.map((leg) => leg.flight),
-        fare: selectedFareOption,
-        passenger: adultForm,
-        contact: contactForm,
-        baggage: selectedBaggageAddOn,
-        seat: confirmedSeatSelection,
-        insurance: insuranceFee,
-        total: bookingTotalPrice,
-      };
-      const response = await fetch("http://localhost:3000/api/payments/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(bookingData),
-      });
-      const result = await response.json();
-      if (result && result.paymentUrl) {
-        setStatusMessage("Chuyển hướng đến trang thanh toán...");
-        window.open(result.paymentUrl, "_blank");
-      } else {
-        setStatusMessage(result.message || "Không thể tạo giao dịch thanh toán.");
+      setStatusMessage("Đang xử lý đặt vé...");
+
+      const primaryFlight = selectedLegFlights[0]?.flight;
+      if (!primaryFlight) {
+        setStatusMessage("Không tìm thấy thông tin chuyến bay.");
+        return;
       }
+
+      const primaryPassenger = passengerForms[0] || {};
+      const passengerName =
+        [primaryPassenger.lastName, primaryPassenger.firstName].filter(Boolean).join(" ") ||
+        contactForm.fullName ||
+        authenticatedUser?.name ||
+        "Khách";
+
+      // Tạo booking trên backend trước, rồi mới chuyển sang màn thanh toán
+      const result = await createBooking({
+        flightId:   primaryFlight.id ?? primaryFlight.flightId,
+        customerName: passengerName,
+        phone:      contactForm.phone,
+        email:      contactForm.email || "",
+        passengers: passengerCount,
+        travelClass: selectedFareOption?.fareLabel || search?.classType || "Economy",
+        note: `Ghế: ${(confirmedSeatSelection.depart || []).join(', ') || "-"}; Tổng: ${bookingTotalPrice}đ`,
+        totalPrice: discountedBookingTotalPrice,
+        promoCode: appliedPromoCode || null,
+      });
+
+      if (!result?.bookingCode) {
+        setStatusMessage("Không thể tạo đặt vé. Vui lòng thử lại.");
+        return;
+      }
+
+      const { bookingCode } = result;
+
+      // Lưu lịch sử đặt vé cho ML gợi ý
+      const histEntry = {
+        fromCode:  primaryFlight.fromCode,
+        toCode:    primaryFlight.toCode,
+        airline:   primaryFlight.airline,
+        price:     bookingTotalPrice,
+        date:      new Date().toISOString(),
+        classType: selectedFareOption?.fareLabel || search?.classType || "Economy",
+      };
+      setBookingHistory((prev) => [histEntry, ...prev].slice(0, 50));
+
+      // Chuẩn bị booking object để pass vào ServicesHub (dùng extraBooking)
+      const newBooking = {
+        bookingCode,
+        passenger:   passengerName,
+        flightId:    String(primaryFlight.id ?? primaryFlight.flightId ?? ""),
+        status:      "reserved",
+        latestEvent: "Đặt vé thành công",
+        reason:      "",
+        totalPrice:  discountedBookingTotalPrice,
+      };
+
+      // Đóng các modal và chuyển sang màn thanh toán ServicesHub
+      setBookingInfoVisible(false);
+      setTravelerInfoVisible(false);
+      setFareSelectionVisible(false);
+      setPendingBookingCode(bookingCode);
+      setPendingFlight(primaryFlight);
+      setPendingBooking(newBooking);
+      setActiveBottomTab("payment");
+      setStatusMessage(`Đã tạo mã đặt vé ${bookingCode}. Vui lòng hoàn tất thanh toán.`);
     } catch (err) {
-      setStatusMessage("Lỗi khi thanh toán: " + err.message);
+      setStatusMessage("Lỗi khi đặt vé: " + (err.message || "Vui lòng thử lại."));
     }
   };
 
   const handleFareOptionSelect = (fareLabel, optionType, totalPrice) => {
-    console.log('[DEBUG] handleFareOptionSelect called:', { fareLabel, optionType, totalPrice });
     setSelectedFareOption({ fareLabel, optionType, totalPrice });
     setStatusMessage(
       `Đã chọn ${fareLabel} - ${optionType === "with" ? "Có hành lý" : "Không hành lý"}: ${totalPrice.toLocaleString("vi-VN")} VND.`,
@@ -1724,6 +2447,14 @@ function AppContent() {
   };
 
   const handleSelectFlightResult = (flight) => {
+    // Chuyến bay phải cất cánh ít nhất 1 tiếng từ bây giờ
+    if (flight.departureDate && flight.departureTime) {
+      const depDt = new Date(`${flight.departureDate}T${flight.departureTime}:00`);
+      if (!isNaN(depDt.getTime()) && depDt < new Date(Date.now() + 60 * 60 * 1000)) {
+        setStatusMessage(`Chuyến bay ${flight.flightCode} khởi hành trong vòng 1 tiếng. Vui lòng chọn chuyến khác.`);
+        return;
+      }
+    }
     if (isRoundTripFlow && roundTripStep === "depart") {
       setSelectedDepartFlight(flight);
       setRoundTripStep("return");
@@ -1761,29 +2492,25 @@ function AppContent() {
     );
   };
 
-  const openFilterModal = () => {
-    setDraftStopFilter(selectedStopFilter);
-    setDraftSelectedAirlines(selectedAirlines);
-    setFilterModalVisible(true);
+  const openBookingInputFromFlight = (flight) => {
+    pushBackAction(() => {
+      setTravelerInfoVisible(false);
+      setFlightListVisible(true);
+    });
+
+    setSelectedDepartFlight(flight);
+    setSelectedReturnFlight(null);
+    setSelectedFareOption(farePackages[0] || selectedFareOption || null);
+    setFareSelectionVisible(false);
+    setFlightListVisible(false);
+    setBookingInfoVisible(false);
+    setTravelerStep("list");
+    setTravelerInfoVisible(true);
+    setStatusMessage(`Đã mở trang nhập thông tin đặt vé cho ${flight.flightCode}.`);
   };
 
-  const closeFilterModal = () => {
-    setFilterModalVisible(false);
-  };
-
-  const resetDraftFilters = () => {
-    setDraftStopFilter("any");
-    setDraftSelectedAirlines([]);
-  };
-
-  const applyFilters = () => {
-    setSelectedStopFilter(draftStopFilter);
-    setSelectedAirlines(draftSelectedAirlines);
-    setFilterModalVisible(false);
-  };
-
-  const toggleDraftAirline = (airline) => {
-    setDraftSelectedAirlines((current) =>
+  const toggleAirline = (airline) => {
+    setSelectedAirlines((current) =>
       current.includes(airline)
         ? current.filter((item) => item !== airline)
         : [...current, airline],
@@ -1894,6 +2621,46 @@ function AppContent() {
                 <View style={styles.percentBubbleRight}>
                   <Text style={styles.percentBubbleText}>%</Text>
                 </View>
+              </View>
+
+              {/* Promo apply area (only on payment) */}
+              <View style={styles.payPromoSection}>
+                <Text style={styles.payPromoLabel}>Mã có thể áp dụng</Text>
+                <View style={styles.payPromoRow}>
+                  <TextInput
+                    style={styles.promoInput}
+                    placeholder="Nhập mã hoặc chọn từ danh sách"
+                    placeholderTextColor="#9ca3af"
+                    value={promoInput}
+                    onChangeText={setPromoInput}
+                  />
+                  <Pressable
+                    style={[styles.promoApplyBtn, promoApplied && styles.promoApplyBtnSuccess]}
+                    onPress={() => {
+                      applyPromoByCode(promoInput);
+                    }}
+                  >
+                    <Text style={[styles.promoApplyText, promoApplied && styles.promoApplyTextSuccess]}>
+                      {promoApplied ? 'Đã áp' : 'Áp mã'}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {collectedPromoCodes.length > 0 && (
+                  <View style={styles.payPromoChipsRow}>
+                    {applicableCollectedPromos.map((promo) => (
+                      <Pressable
+                        key={`payp-${promo.code}`}
+                        style={styles.promoChip}
+                        onPress={() => {
+                          applyPromoByCode(promo.code);
+                        }}
+                      >
+                        <Text style={styles.promoChipText}>{promo.code}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
               </View>
 
               <View style={styles.searchCard}>
@@ -2129,10 +2896,10 @@ function AppContent() {
                   </View>
                   <View style={styles.offerHeaderText}>
                     <Text style={styles.offerTitle}>
-                      Tiết kiệm đến 500K VND
+                      {featuredPromo.title}
                     </Text>
                     <Text style={styles.offerSubtitle}>
-                      with min. transaction from VND 250.000
+                      {featuredPromo.note}
                     </Text>
                   </View>
                   <Text style={styles.offerInfo}>i</Text>
@@ -2160,7 +2927,15 @@ function AppContent() {
                   </Pressable>
                   <Pressable
                     style={styles.receiveButton}
-                    onPress={() => setReceivedOffer(true)}
+                    onPress={() => {
+                      if (!collectedPromoCodes.includes(featuredPromo.code)) {
+                        setCollectedPromoCodes((c) => [...c, featuredPromo.code]);
+                        setStatusMessage(`Đã nhận mã ${featuredPromo.code} vào ví ưu đãi.`);
+                      } else {
+                        setStatusMessage(`Bạn đã có mã ${featuredPromo.code} trong ví.`);
+                      }
+                      setReceivedOffer(true);
+                    }}
                   >
                     <Text
                       style={[
@@ -2183,18 +2958,24 @@ function AppContent() {
                   <Text style={styles.seatsText}>{totalSeats} ghế</Text>
                 </View>
 
-                {suggestions.map((flight) => (
-                  <Pressable
-                    key={flight.id}
-                    onPress={() =>
-                      setStatusMessage(
-                        `Đã chọn ${flight.flightCode} - ${flight.fromCity} đến ${flight.toCity}`,
-                      )
-                    }
-                  >
-                    <SuggestionCard flight={flight} />
-                  </Pressable>
-                ))}
+                {mlSuggestions.length > 0 ? (
+                  <SmartSuggestionsWidget
+                    suggestions={mlSuggestions}
+                    preferences={userPrefs}
+                    onSelectFlight={(flight) => {
+                      openBookingInputFromFlight(flight);
+                    }}
+                    onShowPrediction={(flight) => setPriceWidgetFlight(flight)}
+                  />
+                ) : (
+                  suggestions.map((flight) => (
+                    <SuggestionCard
+                      key={flight.id}
+                      flight={flight}
+                      onPress={() => openBookingInputFromFlight(flight)}
+                    />
+                  ))
+                )}
               </View>
 
               <View style={styles.statusCard}>
@@ -2372,14 +3153,14 @@ function AppContent() {
                       }}
                     >
                       <View style={styles.discoverResultLeft}>
-                        <Text style={styles.discoverResultRoute}>{discoverFrom} → {item.city}</Text>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.discoverResultRoute}>{discoverFrom} → {item.city}</Text>
                         <Text style={styles.discoverResultDay}>{item.dayText}</Text>
-                        <Text style={styles.discoverResultMeta}>{item.subtitle}</Text>
+                        <Text numberOfLines={2} ellipsizeMode="tail" style={styles.discoverResultMeta}>{item.subtitle}</Text>
                       </View>
                       <View style={styles.discoverResultRight}>
                         <Text style={styles.discoverResultLabel}>Khứ hồi từ</Text>
-                        <Text style={styles.discoverResultPrice}>{item.price}</Text>
-                        <Text style={styles.discoverResultAction}>Tìm chuyến bay ›</Text>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.discoverResultPrice}>{item.price}</Text>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.discoverResultAction}>Tìm chuyến bay ›</Text>
                       </View>
                     </Pressable>
                   ))}
@@ -2395,6 +3176,10 @@ function AppContent() {
         </ScrollView>
         )}
 
+        <Pressable style={styles.chatFab} onPress={() => setChatVisible(true)}>
+          <Text style={styles.chatFabIcon}>💬</Text>
+        </Pressable>
+
         <View style={styles.bottomNav}>
           <Pressable
             style={
@@ -2407,6 +3192,10 @@ function AppContent() {
               setPendingBooking(null);
               setPendingFlight(null);
               setActiveBottomTab("search");
+              if (search.from.trim() && search.to.trim()) {
+                runFlightSearch(search, true);
+                setFlightListVisible(true);
+              }
             }}
           >
             <Text
@@ -2470,6 +3259,11 @@ function AppContent() {
                     key={item.id}
                     style={styles.menuDrawerItemRow}
                     onPress={() => {
+                      if (item.id === "settings") {
+                        closeMenuDrawer();
+                        openSettingsPage();
+                        return;
+                      }
                       if (SERVICE_SCREENS[item.id]) {
                         setActiveBottomTab(item.id);
                       } else {
@@ -2571,18 +3365,21 @@ function AppContent() {
                   </Pressable>
                   <TextInput
                     value={authPhone}
-                    onChangeText={setAuthPhone}
-                    placeholder="Số điện thoại"
+                    onChangeText={(text) => setAuthPhone(text.replace(/\D/g, "").slice(0, 10))}
+                    placeholder="Số điện thoại (VD: 0912345678)"
                     placeholderTextColor="#e11d48"
                     keyboardType="phone-pad"
+                    maxLength={10}
                     style={[
                       styles.authPhoneInput,
-                      authPhone.trim().length === 0 && styles.authPhoneInputWarning,
+                      authPhone.trim().length > 0 && !isValidVNPhone(authPhone.trim()) && styles.authPhoneInputWarning,
                     ]}
                   />
                 </View>
 
-                {!isAuthSubmitEnabled ? (
+                {authPhone.trim().length > 0 && !isValidVNPhone(authPhone.trim()) ? (
+                  <Text style={styles.authRequiredText}>Số điện thoại không hợp lệ (VD: 0912345678)</Text>
+                ) : !isAuthSubmitEnabled ? (
                   <Text style={styles.authRequiredText}>Thông tin bắt buộc</Text>
                 ) : (
                   <View style={styles.authRequiredSpacer} />
@@ -2609,6 +3406,32 @@ function AppContent() {
                     {isLoginMode ? "Đăng nhập" : "Đăng ký"}
                   </Text>
                 </Pressable>
+
+                {isLoginMode && biometricAvailable ? (
+                  <View style={styles.faceShortcutWrap}>
+                    <Pressable
+                      style={({ pressed }) => [
+                        styles.faceIdMiniButton,
+                        isFaceIdEnabledForPhone(authPhone.trim()) && styles.faceIdMiniButtonActive,
+                        pressed && styles.faceIdMiniButtonPressed,
+                      ]}
+                      android_ripple={{ color: "rgba(15,52,96,0.12)" }}
+                      onPress={() => {
+                        if (isFaceIdEnabledForPhone(authPhone.trim())) {
+                          setAuthModalVisible(false);
+                          setFaceAuthMode("login");
+                          setFaceAuthVisible(true);
+                        } else {
+                          setShowFaceIdPrompt(true);
+                        }
+                      }}
+                    >
+                      <View style={[styles.faceIdMiniIconBox, isFaceIdEnabledForPhone(authPhone.trim()) && styles.faceIdMiniIconBoxActive]}>
+                        <FaceIdGlyph active={isFaceIdEnabledForPhone(authPhone.trim())} compact size={0.82} />
+                      </View>
+                    </Pressable>
+                  </View>
+                ) : null}
 
                 <View style={styles.authSwitchRow}>
                   <Text style={styles.authSwitchLabel}>
@@ -2676,10 +3499,10 @@ function AppContent() {
                 <Text style={styles.flightListBackText}>←</Text>
               </Pressable>
               <View style={styles.flightListHeaderTextWrap}>
-                <Text style={styles.flightListRouteText}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightListRouteText}>
                   {listFrom} → {listTo}
                 </Text>
-                <Text style={styles.flightListMetaText}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightListMetaText}>
                   {getWeekdayShortLabel(listDate)}, {listDate} · {search.passengers} khách · {search.classType}
                   {isRoundTripFlow
                     ? roundTripStep === "depart"
@@ -2702,23 +3525,52 @@ function AppContent() {
                     showsHorizontalScrollIndicator={false}
                     contentContainerStyle={styles.resultDateStrip}
                   >
-                    {resultDateTabs.map((item, index) => (
-                      <View
-                        key={item.id}
-                        style={[
-                          styles.resultDateItem,
-                          index === 1 && styles.resultDateItemActive,
-                        ]}
-                      >
-                        <Text style={styles.resultDateDay}>{item.weekday}</Text>
-                        <Text style={styles.resultDateLabel}>{item.label}</Text>
-                        <Text style={styles.resultDatePrice}>
-                          {item.lowestPrice
-                            ? `${item.lowestPrice.toLocaleString("vi-VN")} VND`
-                            : "Xem giá"}
-                        </Text>
-                      </View>
-                    ))}
+                    {(() => {
+                      const activeTabId = dateLabelToIso(listDate);
+                      const tabPrices = resultDateTabs.filter(t => t.lowestPrice).map(t => t.lowestPrice);
+                      const minTabPrice = tabPrices.length ? Math.min(...tabPrices) : 0;
+                      const maxTabPrice = tabPrices.length ? Math.max(...tabPrices) : 1;
+                      const tabPriceRange = maxTabPrice - minTabPrice || 1;
+                      return resultDateTabs.map((item) => {
+                        const isActive = item.id === activeTabId;
+                        const barFill = item.lowestPrice
+                          ? Math.max(0.15, (item.lowestPrice - minTabPrice) / tabPriceRange)
+                          : 0;
+                        return (
+                          <Pressable
+                            key={item.id}
+                            style={[styles.resultDateItem, isActive && styles.resultDateItemActive]}
+                            onPress={() => {
+                              const [y, m, d] = item.id.split('-').map(Number);
+                              const newLabel = buildDateLabel(d, m, y);
+                              const updatedSearch = showingReturnStep
+                                ? { ...search, returnDate: newLabel }
+                                : { ...search, departDate: newLabel };
+                              setSearch(updatedSearch);
+                              runFlightSearch(updatedSearch, true);
+                            }}
+                          >
+                            <Text style={styles.resultDateDay}>{item.weekday}</Text>
+                            <Text style={styles.resultDateLabel}>{item.label}</Text>
+                            <Text style={[styles.resultDatePrice, !item.lowestPrice && { color: '#94a3b8' }]}>
+                              {item.lowestPrice
+                                ? `${item.lowestPrice.toLocaleString("vi-VN")}đ`
+                                : "—"}
+                            </Text>
+                            {tabPrices.length > 0 && (
+                              <View style={styles.resultDateBarTrack}>
+                                <View
+                                  style={[
+                                    styles.resultDateBarFill,
+                                    { width: `${Math.round(barFill * 100)}%`, backgroundColor: isActive ? '#ffffff' : '#1d4ed8' },
+                                  ]}
+                                />
+                              </View>
+                            )}
+                          </Pressable>
+                        );
+                      });
+                    })()}
                   </ScrollView>
                   <Pressable
                     style={styles.resultCalendarButton}
@@ -2730,58 +3582,71 @@ function AppContent() {
                   </Pressable>
                 </View>
 
-                <View style={styles.resultFilterBar}>
+                {/* ── Sort row ── */}
+                <View style={styles.resultSortOnlyBar}>
                   <Pressable
-                    style={styles.resultFilterLeft}
-                    onPress={openFilterModal}
-                  >
-                    <Text style={styles.resultFilterIcon}>☷</Text>
-                    <Text style={styles.resultFilterText}>Bộ lọc</Text>
-                    {filterCount > 0 ? (
-                      <View style={styles.resultFilterBadge}>
-                        <Text style={styles.resultFilterBadgeText}>{filterCount}</Text>
-                      </View>
-                    ) : null}
-                  </Pressable>
-                  <Pressable
-                    onPress={() =>
-                      setSortMode((current) =>
-                        current === "lowest" ? "highest" : "lowest",
-                      )
-                    }
+                    onPress={() => setSortMode((c) => c === "lowest" ? "highest" : "lowest")}
                     style={styles.resultSortWrap}
                   >
                     <Text style={styles.resultSortText}>{sortLabel}</Text>
-                    <Text style={styles.resultSortArrow}>
-                      {sortMode === "lowest" ? "⌄" : "⌃"}
-                    </Text>
+                    <Text style={styles.resultSortArrow}>{sortMode === "lowest" ? "⌄" : "⌃"}</Text>
                   </Pressable>
+                  {(selectedAirlines.length > 0 || promoOnly || selectedPriceMax > 0) && (
+                    <Pressable
+                      style={styles.inlineResetBtn}
+                      onPress={() => { setSelectedAirlines([]); setPromoOnly(false); setSelectedPriceMax(0); }}
+                    >
+                      <Text style={styles.inlineResetText}>✕ Xóa lọc</Text>
+                    </Pressable>
+                  )}
                 </View>
 
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.resultChipRow}
-                >
-                  <Pressable
-                    style={[styles.resultChip, styles.resultChipActive]}
-                    onPress={openFilterModal}
-                  >
-                    <Text style={[styles.resultChipText, styles.resultChipTextActive]}>
-                      {selectedAirlines.length === 1 ? selectedAirlines[0] : "VietJet Air"}
-                    </Text>
-                  </Pressable>
+                {/* ── Price chips ── */}
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.resultChipRow}>
+                  {[
+                    { key: 0, label: "Tất cả giá" },
+                    { key: 1500000, label: "< 1.5 triệu" },
+                    { key: 2000000, label: "< 2 triệu" },
+                    { key: 3000000, label: "< 3 triệu" },
+                  ].map((item) => {
+                    const active = selectedPriceMax === item.key && !(item.key === 0 && selectedPriceMax === 0 && false);
+                    const isActive = item.key === 0 ? selectedPriceMax === 0 : selectedPriceMax === item.key;
+                    return (
+                      <Pressable
+                        key={item.key}
+                        style={[styles.resultChip, isActive && styles.resultChipActive]}
+                        onPress={() => setSelectedPriceMax(item.key)}
+                      >
+                        <Text style={[styles.resultChipText, isActive && styles.resultChipTextActive]}>
+                          {item.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+
+                {/* ── Airline + promo chips ── */}
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.resultChipRow}>
+                  {airlinePriceOptions.map((item) => {
+                    const active = selectedAirlines.includes(item.airline);
+                    return (
+                      <Pressable
+                        key={item.airline}
+                        style={[styles.resultChip, active && styles.resultChipActive]}
+                        onPress={() => toggleAirline(item.airline)}
+                      >
+                        <Text style={[styles.resultChipText, active && styles.resultChipTextActive]}>
+                          {item.airline}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
                   <Pressable
                     style={[styles.resultChip, promoOnly && styles.resultChipActive]}
-                    onPress={() => setPromoOnly((current) => !current)}
+                    onPress={() => setPromoOnly((c) => !c)}
                   >
-                    <Text
-                      style={[
-                        styles.resultChipText,
-                        promoOnly && styles.resultChipTextActive,
-                      ]}
-                    >
-                      Ưu đãi mừng Đại Lễ
+                    <Text style={[styles.resultChipText, promoOnly && styles.resultChipTextActive]}>
+                      Ưu đãi
                     </Text>
                   </Pressable>
                 </ScrollView>
@@ -2794,10 +3659,7 @@ function AppContent() {
                   </View>
                 ) : (
                   filteredResults.map((flight, index) => (
-                    <Pressable
-                      key={`${flight.id}-${flight.flightCode}-${flight.departureTime}`}
-                      onPress={() => handleSelectFlightResult(flight)}
-                    >
+                    <Pressable key={`${flight.id}-${flight.flightCode}-${flight.departureTime}`} onPress={() => handleSelectFlightResult(flight)}>
                       <FlightResultCard flight={flight} highlight={index === 0} />
                     </Pressable>
                   ))
@@ -2808,6 +3670,16 @@ function AppContent() {
                 <Text style={styles.statusText}>{statusMessage}</Text>
               </View>
             </ScrollView>
+
+            {/* ── Footer: single price forecast button ── */}
+            <View style={styles.flightListForecastFooter}>
+              <Pressable
+                style={styles.flightListForecastBtn}
+                onPress={() => setAirlineForecastVisible(true)}
+              >
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.flightListForecastBtnText}>📊 Dự đoán giá theo hãng & thời gian</Text>
+              </Pressable>
+            </View>
           </SafeAreaView>
         </Modal>
 
@@ -2827,10 +3699,10 @@ function AppContent() {
                 <Text style={styles.farePageBackText}>←</Text>
               </Pressable>
               <View style={styles.farePageHeaderTextWrap}>
-                <Text style={styles.farePageRouteText}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.farePageRouteText}>
                   {activeTab === 1 ? `${search.from} ⇄ ${search.to}` : `${search.from} → ${search.to}`}
                 </Text>
-                <Text style={styles.farePageMetaText}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.farePageMetaText}>
                   {selectedLegFlights.length === 2 ? "Khứ hồi" : "Một chiều"} · {search.passengers} khách
                 </Text>
               </View>
@@ -2891,20 +3763,20 @@ function AppContent() {
 
                         <View style={styles.journeyTimelineCityCol}>
                           <View style={styles.journeyTimelineCityRow}>
-                            <Text style={styles.journeyTimelineCityName}>{item.flight.fromCity}</Text>
+                            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyTimelineCityName}>{item.flight.fromCity}</Text>
                             <Text style={styles.journeyTimelineCityCode}>{item.flight.fromCode}</Text>
                           </View>
 
                           <View style={styles.journeyTimelineAirlineRowMiddle}>
-                            <Text style={styles.journeyAirlineText}>{item.flight.airline}</Text>
+                            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyAirlineText}>{item.flight.airline}</Text>
                             <Text style={styles.journeyAirlineDivider}>|</Text>
-                            <Text style={styles.journeyAirlineClass}>{search.classType}</Text>
+                            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyAirlineClass}>{search.classType}</Text>
                             <Text style={styles.journeyAirlineDivider}>|</Text>
-                            <Text style={styles.journeyAirlineCode}>{item.flight.flightCode}</Text>
+                            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyAirlineCode}>{item.flight.flightCode}</Text>
                           </View>
 
                           <View style={styles.journeyTimelineCityRowBottom}>
-                            <Text style={styles.journeyTimelineCityNameDestination}>{item.flight.toCity}</Text>
+                            <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyTimelineCityNameDestination}>{item.flight.toCity}</Text>
                             <Text style={styles.journeyTimelineCityCode}>{item.flight.toCode}</Text>
                           </View>
                         </View>
@@ -2915,8 +3787,8 @@ function AppContent() {
                       </Text>
 
                       <View style={styles.journeyTagRow}>
-                        <Text style={styles.journeyTagRed}>Ưu đãi mừng Đại Lễ</Text>
-                        <Text style={styles.journeyTagBlue}>Mã Khuyến Mãi Mới 'TVLKBANMOI'</Text>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyTagRed}>Ưu đãi mừng Đại Lễ</Text>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.journeyTagBlue}>Mã Khuyến Mãi Mới 'TVLKBANMOI'</Text>
                         <Text style={styles.journeyTagMore}>+1</Text>
                       </View>
                     </View>
@@ -2957,10 +3829,7 @@ function AppContent() {
                     <Pressable
                       key={option.id}
                       style={[styles.fareSampleCard, selected && styles.fareSampleCardSelected]}
-                      onPress={() => {
-                        console.log('[DEBUG] fare card pressed:', option.id);
-                        handleFareOptionSelect(option.fareLabel, option.optionType, option.totalPrice);
-                      }}
+                      onPress={() => handleFareOptionSelect(option.fareLabel, option.optionType, option.totalPrice)}
                     >
                       <View style={styles.fareSampleTopRow}>
                         <View style={styles.fareSampleHeaderWrap}>
@@ -2976,7 +3845,6 @@ function AppContent() {
                             selected && styles.fareSamplePickButtonActive,
                           ]}
                           onPress={() => {
-                            console.log('[DEBUG] fare pick button pressed:', option.id);
                             handleFareOptionSelect(
                               option.fareLabel,
                               option.optionType,
@@ -3037,10 +3905,7 @@ function AppContent() {
               </Text>
               <Pressable
                 style={styles.fareContinueButton}
-                onPress={() => {
-                  console.log('[DEBUG] fareContinueButton pressed');
-                  openTravelerInfoPage();
-                }}
+                onPress={openTravelerInfoPage}
               >
                 <Text style={styles.fareContinueButtonText}>Tiếp tục</Text>
               </Pressable>
@@ -3056,15 +3921,16 @@ function AppContent() {
           <SafeAreaView style={styles.travelerPageSafeArea}>
             <StatusBar barStyle="light-content" />
 
+            {travelerStep === "list" && <>
             <View style={styles.travelerTopHeader}>
               <View style={styles.travelerHeaderRow}>
                 <Pressable onPress={closeTravelerInfoPage} style={styles.travelerBackBtn}>
                   <Text style={styles.travelerBackText}>←</Text>
                 </Pressable>
-                <Text style={styles.travelerHeaderTitle}>Thêm thông tin hành khách</Text>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerHeaderTitle}>Thêm thông tin hành khách</Text>
                 <Text style={styles.travelerStepText}>1 - 2 - 3</Text>
               </View>
-              <Text style={styles.travelerHeaderSub}>◌ Hãy hoàn tất đặt vé ngay!</Text>
+              <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerHeaderSub}>◌ Hãy hoàn tất đặt vé ngay!</Text>
             </View>
 
             <ScrollView
@@ -3095,15 +3961,15 @@ function AppContent() {
                     <View key={`traveler-${item.id}`} style={styles.travelerFlightBlock}>
                       <View style={styles.travelerFlightTopRow}>
                         <Text style={styles.travelerTripChip}>{item.label}</Text>
-                        <Text style={styles.travelerDateText}>{dateLabel}</Text>
+                        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerDateText}>{dateLabel}</Text>
                       </View>
-                      <Text style={styles.travelerRouteCodeText}>
+                      <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerRouteCodeText}>
                         {item.flight.fromCode} → {item.flight.toCode}
                       </Text>
-                      <Text style={styles.travelerTimeMetaText}>
+                      <Text numberOfLines={2} ellipsizeMode="tail" style={styles.travelerTimeMetaText}>
                         {item.flight.departureTime} - {item.flight.arrivalTime} | {durationHour}h {String(durationMinute).padStart(2, "0")}m | {getStopText(item.flight.stops)}
                       </Text>
-                      <Text style={styles.travelerFareMetaText}>
+                      <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerFareMetaText}>
                         {item.flight.airline} · {selectedFareOption?.fareLabel || search.classType}
                       </Text>
                     </View>
@@ -3127,45 +3993,69 @@ function AppContent() {
                   </View>
                 ) : null}
 
-                {travelerItems.map((item, index) => (
-                  <Pressable
-                    key={item.id}
-                    style={styles.travelerPassengerItem}
-                    onPress={openAdultPassengerForm}
-                  >
-                    <View style={styles.travelerPassengerCheckBox} />
-                    <Text style={styles.travelerPassengerName}>{item.label}</Text>
-                    <View style={styles.travelerPassengerEditWrap}>
-                      <Text style={styles.travelerPassengerEditText}>Thay đổi</Text>
-                      <Text style={styles.travelerPassengerEditIcon}>✎</Text>
-                    </View>
-                  </Pressable>
-                ))}
+                {travelerItems.map((item) => {
+                  const form = passengerForms[item.index] || {};
+                  const isFilled = form.lastName?.trim() && form.firstName?.trim();
+                  return (
+                    <Pressable
+                      key={item.id}
+                      style={[styles.travelerPassengerItem, isFilled && styles.travelerPassengerItemFilled]}
+                      onPress={() => openAdultPassengerForm(item.index)}
+                    >
+                      <View style={[styles.travelerPassengerCheckBox, isFilled && styles.travelerPassengerCheckBoxFilled]}>
+                        {isFilled && <Text style={{ color: "#fff", fontSize: 16, fontWeight: "700" }}>✓</Text>}
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.travelerPassengerName, !isFilled && { color: "#6b7280" }]}>
+                          {isFilled ? item.label : `${item.type === "adult" ? "Người lớn" : "Trẻ em"} ${item.index + 1} — Chưa nhập`}
+                        </Text>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                          {confirmedPassengerTypes[item.index] ? (
+                            <Text style={{ fontSize: 11, color: confirmedPassengerTypes[item.index] === 'adult' ? '#1d4ed8' : '#7c3aed', fontWeight: '600' }}>
+                              ✓ {confirmedPassengerTypes[item.index] === 'adult' ? 'Người lớn' : 'Trẻ em'}
+                            </Text>
+                          ) : isFilled ? (
+                            <Text style={{ fontSize: 11, color: '#6b7280' }}>
+                              {item.type === 'adult' ? 'Người lớn' : 'Trẻ em'}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
+                      <View style={styles.travelerPassengerEditWrap}>
+                        <Text style={styles.travelerPassengerEditText}>{isFilled ? "Sửa" : "Nhập"}</Text>
+                        <Text style={styles.travelerPassengerEditIcon}>✎</Text>
+                      </View>
+                    </Pressable>
+                  );
+                })}
 
-                {selectablePassengerTotal >= 2 ? (
-                  <Pressable
-                    style={styles.travelerAddPassengerRow}
-                    onPress={() => setStatusMessage("Đã mở thêm hành khách.")}
-                  >
-                    <Text style={styles.travelerAddPassengerText}>+ Thêm hành khách</Text>
-                  </Pressable>
-                ) : null}
               </View>
 
-              <Text style={styles.travelerStandaloneTitle}>Liên hệ</Text>
+              <Text style={styles.travelerStandaloneTitle}>Liên hệ <Text style={{ color: "#ef4444", fontSize: 14 }}>*</Text></Text>
               <View style={styles.travelerContactCard}>
                 <View style={styles.travelerContactTopRow}>
                   <Text style={styles.travelerContactAvatar}>◉</Text>
-                  <Text style={styles.travelerContactLogin}>Bạn đã đăng nhập</Text>
+                  <Text style={styles.travelerContactLogin}>
+                    {authenticatedUser ? "Bạn đã đăng nhập" : "Thông tin liên hệ"}
+                  </Text>
                 </View>
-                <Text style={styles.travelerContactHint}>Vé điện tử sẽ được gửi cho người dưới đây.</Text>
-                <Pressable
-                  style={styles.travelerContactInputRow}
-                  onPress={openContactForm}
-                >
-                  <Text style={styles.travelerContactInputText}>Điền thông tin liên hệ *</Text>
-                  <Text style={styles.travelerPassengerPlus}>⊕</Text>
-                </Pressable>
+                <Text style={styles.travelerContactHint}>Vé điện tử sẽ được gửi đến email bên dưới.</Text>
+                {contactForm.fullName || contactForm.phone ? (
+                  <Pressable hitSlop={20} style={styles.travelerContactFilledRow} onPress={openContactForm}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.travelerContactFilledName}>{contactForm.fullName || "—"}</Text>
+                      <Text style={styles.travelerContactFilledMeta}>
+                        {contactForm.countryCode} {contactForm.phone}{contactForm.email ? `  ·  ${contactForm.email}` : ""}
+                      </Text>
+                    </View>
+                    <Text style={styles.travelerPassengerEditIcon}>✎</Text>
+                  </Pressable>
+                ) : (
+                  <Pressable hitSlop={20} style={styles.travelerContactInputRow} onPress={openContactForm}>
+                    <Text style={styles.travelerContactInputText}>Điền thông tin liên hệ <Text style={{ color: "#ef4444" }}>*</Text></Text>
+                    <Text style={styles.travelerPassengerPlus}>⊕</Text>
+                  </Pressable>
+                )}
               </View>
 
               <Text style={styles.travelerStandaloneTitle}>Nhu yếu phẩm chuyến bay</Text>
@@ -3208,15 +4098,17 @@ function AppContent() {
                       </Text>
                     </View>
                     <View style={styles.travelerBaggageAirlineRow}>
-                      <Text style={styles.travelerAirlineLogoMark}>vietjet air.com</Text>
-                      <Pressable onPress={() => setStatusMessage("Đang mở chi tiết hành lý.") }>
-                        <Text style={styles.travelerBaggageDetailLink}>Chi tiết hành lý</Text>
-                      </Pressable>
+                      <Text style={styles.travelerAirlineLogoMark}>
+                        {selectedLegFlights[0]?.flight.airline || "Hãng hàng không"}
+                      </Text>
+                      <Text style={styles.travelerBaggageDetailLink}>Chính sách hành lý áp dụng theo hạng vé đã chọn</Text>
                     </View>
 
                     <View style={styles.travelerBaggageDivider} />
 
-                    <Text style={styles.travelerPassengerBaggageTitle}>Người lớn 1</Text>
+                    <Text style={styles.travelerPassengerBaggageTitle}>
+                      {[primaryPassengerForm.lastName, primaryPassengerForm.firstName].filter(Boolean).join(" ") || "Người lớn 1"}
+                    </Text>
                     <View style={styles.travelerBaggageMetricRow}>
                       <Text style={styles.travelerBaggageMetricLabel}>🧳 hành lý xách tay</Text>
                       <Text style={styles.travelerBaggageMetricValue}>{selectedFarePackage.carryOnKg}kg</Text>
@@ -3278,16 +4170,30 @@ function AppContent() {
                 </Text>
                 {seatSelectionCompleted ? (
                   <View style={[styles.travelerSeatBottomRow, styles.travelerSeatBottomRowSelected]}>
-                    <Text style={styles.travelerSeatSelectedText}>Đã chọn ghế</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.travelerSeatSelectedText}>
+                        {(confirmedSeatSelection.depart || []).map((s, i) => `${i + 1}.${s}`).join('  ') || 'Đã chọn ghế'}
+                      </Text>
+                      {selectedSeatFee > 0 && (
+                        <Text style={{ fontSize: 12, color: '#15803d', marginTop: 2 }}>
+                          +{selectedSeatFee.toLocaleString('vi-VN')} VND
+                        </Text>
+                      )}
+                    </View>
                     <Pressable style={styles.travelerSeatPickBtn} onPress={openSeatForm}>
                       <Text style={styles.travelerSeatPickText}>Chỉnh sửa</Text>
                     </Pressable>
                   </View>
                 ) : (
                   <View style={styles.travelerSeatBottomRow}>
-                    <Text style={styles.travelerSeatPriceText}>
-                      Từ <Text style={styles.travelerSeatPriceValue}>0 VND</Text>
-                    </Text>
+                    <View>
+                      <Text style={styles.travelerSeatPriceText}>
+                        Từ <Text style={styles.travelerSeatPriceValue}>MIỄN PHÍ</Text>
+                      </Text>
+                      <Text style={{ fontSize: 11, color: '#6b7280', marginTop: 2 }}>
+                        Cần chọn {selectablePassengerTotal} ghế
+                      </Text>
+                    </View>
                     <Pressable style={styles.travelerSeatPickBtn} onPress={openSeatForm}>
                       <Text style={styles.travelerSeatPickText}>Chọn ›</Text>
                     </Pressable>
@@ -3297,24 +4203,769 @@ function AppContent() {
             </ScrollView>
 
             <View style={styles.travelerBottomBar}>
-              <View>
-                <Text style={styles.travelerBottomLabel}>Tổng giá tiền cho 1 người</Text>
-                <Text style={styles.travelerBottomPrice}>
+              <View style={styles.travelerBottomInfo}>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerBottomLabel}>Tổng cộng ({selectablePassengerTotal} hành khách)</Text>
+                <Text numberOfLines={1} ellipsizeMode="tail" style={styles.travelerBottomPrice}>
                   {travelerTotalPrice.toLocaleString("vi-VN")} VND
                 </Text>
               </View>
+              {(() => {
+                const primaryForm = passengerForms[0] || {};
+                const isContactFilled = Boolean(contactForm.fullName?.trim() && contactForm.phone?.trim() && isValidVNPhone(contactForm.phone.trim()));
+                const isPassengerFilled = Boolean(primaryForm.lastName?.trim() && primaryForm.firstName?.trim());
+                const canContinue = isContactFilled && isPassengerFilled && seatSelectionCompleted;
+                return (
+                  <Pressable
+                    style={[styles.travelerContinueBtn, !canContinue && styles.travelerContinueBtnDisabled]}
+                    onPress={handleTravelerContinue}
+                    disabled={!canContinue}
+                  >
+                    <Text style={styles.travelerContinueText}>Tiếp tục</Text>
+                  </Pressable>
+                );
+              })()}
+            </View>
+            </>}
+            {travelerStep === "form" && <>
+            <View style={styles.adultFormHeader}>
+              <Pressable onPress={closeAdultPassengerForm} style={styles.travelerBackBtn}>
+                <Text style={styles.travelerBackText}>←</Text>
+              </Pressable>
+              <Text style={styles.adultFormTitle}>
+                {activePassengerIndex < passengerCounts.adult
+                  ? `Người lớn ${activePassengerIndex + 1}`
+                  : `Trẻ em ${activePassengerIndex - passengerCounts.adult + 1}`}
+              </Text>
+              <View style={styles.travelerBackBtn} />
+            </View>
+
+            <ScrollView
+              style={styles.adultFormScroll}
+              contentContainerStyle={styles.adultFormContent}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.adultGuideCard}>
+                <Text style={styles.adultGuideTitle}>Thông tin hành khách</Text>
+                <Text style={styles.adultGuideText}>
+                  · Vui lòng nhập tên bằng tiếng Anh không dấu (không có ký tự đặc biệt), chính xác như trên giấy tờ tùy thân.
+                </Text>
+                <Text style={styles.adultGuideText}>
+                  · Đối với du lịch nước ngoài, hộ chiếu cần còn hiệu lực ít nhất 6 tháng sau ngày khởi hành.
+                </Text>
+              </View>
+
+              <View style={styles.adultFieldBlock}>
+                <Text style={styles.adultFieldLabel}>Giới tính</Text>
+                <Pressable style={styles.adultSelectField} onPress={openGenderPicker}>
+                  <View>
+                    <Text
+                      style={[
+                        styles.adultSelectValue,
+                        !(passengerForms[activePassengerIndex]?.gender) && styles.adultSelectValuePlaceholder,
+                      ]}
+                    >
+                      {passengerForms[activePassengerIndex]?.gender || "Chọn giới tính"}
+                    </Text>
+                  </View>
+                  <Text style={styles.adultSelectChevron}>⌄</Text>
+                </Pressable>
+
+                <Text style={styles.adultFieldLabel}>Họ <Text style={{ color: "#ef4444" }}>*</Text></Text>
+                <TextInput
+                  value={passengerForms[activePassengerIndex]?.lastName ?? ""}
+                  onChangeText={(value) => updateAdultFormField("lastName", value)}
+                  placeholder="VD: NGUYEN"
+                  placeholderTextColor="#9ca3af"
+                  autoCapitalize="characters"
+                  style={[
+                    styles.adultFieldInput,
+                    !passengerForms[activePassengerIndex]?.lastName && styles.adultFieldInputRequired,
+                  ]}
+                />
+                <Text style={styles.adultFieldHint}>Nhập chữ in hoa không dấu, như trên CMND</Text>
+
+                <Text style={styles.adultFieldLabel}>Tên đệm và tên <Text style={{ color: "#ef4444" }}>*</Text></Text>
+                <TextInput
+                  value={passengerForms[activePassengerIndex]?.firstName ?? ""}
+                  onChangeText={(value) => updateAdultFormField("firstName", value)}
+                  placeholder="VD: VAN ANH"
+                  placeholderTextColor="#9ca3af"
+                  autoCapitalize="characters"
+                  style={[
+                    styles.adultFieldInput,
+                    !passengerForms[activePassengerIndex]?.firstName && styles.adultFieldInputRequired,
+                  ]}
+                />
+                <Text style={styles.adultFieldHint}>Nhập chữ in hoa không dấu, như trên CMND</Text>
+
+                <Text style={styles.adultFieldLabel}>Ngày sinh</Text>
+                <TextInput
+                  value={passengerForms[activePassengerIndex]?.birthday ?? ""}
+                  onChangeText={(value) => updateAdultFormField("birthday", value)}
+                  placeholder="DD/MM/YYYY"
+                  placeholderTextColor="#9ca3af"
+                  keyboardType="numeric"
+                  maxLength={10}
+                  style={styles.adultFieldInput}
+                />
+                <Text style={styles.adultFieldHint}>
+                  {activePassengerIndex < passengerCounts.adult
+                    ? "Hành khách người lớn (từ 12 tuổi trở lên)"
+                    : "Hành khách trẻ em (từ 2 đến dưới 12 tuổi)"}
+                </Text>
+
+                <Text style={styles.adultFieldLabel}>Quốc tịch</Text>
+                <Pressable style={styles.adultSelectField} onPress={openCountryPicker}>
+                  <View>
+                    <Text
+                      style={[
+                        styles.adultSelectValue,
+                        !(passengerForms[activePassengerIndex]?.nationality) && styles.adultSelectValuePlaceholder,
+                      ]}
+                    >
+                      {passengerForms[activePassengerIndex]?.nationality || "Chọn quốc tịch"}
+                    </Text>
+                  </View>
+                  <Text style={styles.adultSelectChevron}>⌄</Text>
+                </Pressable>
+
+                <Text style={styles.adultFieldLabel}>Số CMND/CCCD/Hộ chiếu</Text>
+                <TextInput
+                  value={passengerForms[activePassengerIndex]?.idNumber ?? ""}
+                  onChangeText={(value) => updateAdultFormField("idNumber", value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="Nhập số CCCD (12 số)"
+                  placeholderTextColor="#9ca3af"
+                  keyboardType="numeric"
+                  maxLength={12}
+                  style={styles.adultFieldInput}
+                />
+                <Text style={styles.adultFieldHint}>
+                  Đối với hành khách là trẻ em hoặc trẻ sơ sinh, vui lòng nhập giấy tờ tùy thân của người giám hộ đi cùng trẻ.
+                </Text>
+              </View>
+            </ScrollView>
+
+            <View style={styles.adultFormBottomBar}>
               <Pressable
-                style={styles.travelerContinueBtn}
+                style={styles.adultFormSaveBtn}
                 onPress={() => {
-                  console.log('[DEBUG] travelerContinueBtn pressed');
-                  handleTravelerContinue();
+                  const label = activePassengerIndex < passengerCounts.adult
+                    ? `Người lớn ${activePassengerIndex + 1}`
+                    : `Trẻ em ${activePassengerIndex - passengerCounts.adult + 1}`;
+                  setStatusMessage(`Đã lưu thông tin hành khách ${label}.`);
+                  closeAdultPassengerForm();
                 }}
               >
-                <Text style={styles.travelerContinueText}>Tiếp tục</Text>
+                <Text style={styles.adultFormSaveText}>Lưu</Text>
               </Pressable>
             </View>
+            </>}
+            {travelerStep === "gender" && (
+              <View style={styles.pickerOverlayInline}>
+                <Pressable style={styles.pickerBackdrop} onPress={closeGenderPicker} />
+                <View style={styles.genderSheet}>
+                  <View style={styles.genderSheetHandle} />
+                  <Text style={styles.genderSheetTitle}>Giới tính</Text>
+                  {[
+                    { label: "Nam", value: "Nam" },
+                    { label: "Nữ", value: "Nữ" },
+                  ].map((option) => {
+                    const active = (passengerForms[activePassengerIndex]?.gender) === option.value;
+                    return (
+                      <Pressable
+                        key={option.value}
+                        style={styles.genderOptionRow}
+                        onPress={() => selectGender(option.value)}
+                      >
+                        <Text style={styles.genderOptionRadio}>{active ? "◉" : "◯"}</Text>
+                        <Text style={styles.genderOptionText}>{option.label}</Text>
+                      </Pressable>
+                    );
+                  })}
+                  <Pressable style={styles.genderDoneButton} onPress={closeGenderPicker}>
+                    <Text style={styles.genderDoneButtonText}>Hoàn tất</Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
+            {travelerStep === "country" && <>
+              <View style={styles.countrySearchBarWrap}>
+                <View style={styles.countrySearchInputWrap}>
+                  <Text style={styles.countrySearchIcon}>⌕</Text>
+                  <TextInput
+                    value={countryKeyword}
+                    onChangeText={setCountryKeyword}
+                    placeholder="Nhập tên quốc gia"
+                    placeholderTextColor="#9ca3af"
+                    style={styles.countrySearchInput}
+                  />
+                </View>
+                <Pressable onPress={closeCountryPicker}>
+                  <Text style={styles.countryCancelText}>Hủy</Text>
+                </Pressable>
+              </View>
+              <ScrollView
+                style={styles.countryListScroll}
+                contentContainerStyle={styles.countryListContent}
+                showsVerticalScrollIndicator={false}
+              >
+                {filteredCountries.map((country) => (
+                  <Pressable
+                    key={country}
+                    style={styles.countryItemRow}
+                    onPress={() => selectCountry(country)}
+                  >
+                    <Text style={styles.countryItemText}>{country}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            </>}
           </SafeAreaView>
         </Modal>
+
+        <Modal
+          transparent
+          visible={paymentSuccessVisible}
+          animationType="fade"
+          onRequestClose={() => {}}
+        >
+          <View style={styles.paySuccessOverlay}>
+            <View style={styles.paySuccessCard}>
+              <View style={styles.paySuccessIconCircle}>
+                <Text style={styles.paySuccessIconText}>✓</Text>
+              </View>
+              <Text style={styles.paySuccessTitle}>Đặt vé thành công!</Text>
+              <Text style={styles.paySuccessMessage}>
+                Cảm ơn bạn đã đặt vé. Thông tin vé sẽ được gửi đến số điện thoại đã đăng ký.
+              </Text>
+              <Text style={styles.paySuccessCountdown}>
+                Quay về trang chủ sau {paymentCountdown}s...
+              </Text>
+              <Pressable style={styles.paySuccessBtn} onPress={resetToHome}>
+                <Text style={styles.paySuccessBtnText}>Về trang chủ ngay</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
+
+        <ChatWidget
+          visible={chatVisible}
+          onClose={() => setChatVisible(false)}
+        />
+
+        {/* ── FaceID prompt sau khi đăng nhập / đăng ký ── */}
+        <Modal
+          transparent
+          visible={showFaceIdPrompt}
+          animationType="fade"
+          onRequestClose={() => setShowFaceIdPrompt(false)}
+        >
+          <View style={styles.facePromptOverlay}>
+            <View style={styles.facePromptCard}>
+              <View style={styles.facePromptHero}>
+                <View style={styles.facePromptHeroIconWrap}>
+                  <FaceIdGlyph active size={0.96} />
+                </View>
+                <Text style={styles.facePromptTitle}>Bạn có muốn kích hoạt Face ID cho các lần đăng nhập sau không?</Text>
+                <Text style={styles.facePromptMsg}>
+                  Hệ thống sẽ mở camera để quét và lưu dữ liệu khuôn mặt cục bộ trên thiết bị.
+                  Từ lần sau bạn chỉ cần chạm vào biểu tượng khuôn mặt để đăng nhập nhanh hơn.
+                </Text>
+              </View>
+              <View style={styles.facePromptBenefitRow}>
+                <View style={styles.facePromptBenefitPill}><Text style={styles.facePromptBenefitText}>Quét 1 lần</Text></View>
+                <View style={styles.facePromptBenefitPill}><Text style={styles.facePromptBenefitText}>Đăng nhập nhanh</Text></View>
+                <View style={styles.facePromptBenefitPill}><Text style={styles.facePromptBenefitText}>Bật/tắt trong Cài đặt</Text></View>
+              </View>
+              <Pressable
+                style={styles.facePromptBtnPrimary}
+                onPress={() => {
+                  setShowFaceIdPrompt(false);
+                  setFaceAuthMode("register");
+                  setFaceAuthVisible(true);
+                }}
+              >
+                <Text style={styles.facePromptBtnPrimaryText}>Có, quét ngay</Text>
+              </Pressable>
+              <Pressable
+                style={styles.facePromptBtnSecondary}
+                onPress={() => {
+                  if (authenticatedUser?.phone) {
+                    setFaceIdPromptDismissedPhone(authenticatedUser.phone);
+                  } else if (authPhone.trim()) {
+                    setFaceIdPromptDismissedPhone(authPhone.trim());
+                  }
+                  setShowFaceIdPrompt(false);
+                }}
+              >
+                <Text style={styles.facePromptBtnSecondaryText}>Không, để sau</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
+
+        {/* ── Payment QR Modal (10-minute countdown) ── */}
+        <Modal
+          visible={paymentQRVisible}
+          animationType="slide"
+          onRequestClose={() => {
+            if (paymentTimerRef2.current) clearInterval(paymentTimerRef2.current);
+            setPaymentQRVisible(false);
+            setPaymentSessionUrl('');
+          }}
+        >
+          <SafeAreaView style={styles.payQRPage}>
+            {/* Header */}
+            <View style={styles.payQRHeader}>
+              <Pressable
+                style={styles.payQRBackBtn}
+                onPress={() => {
+                  if (paymentTimerRef2.current) clearInterval(paymentTimerRef2.current);
+                  setPaymentQRVisible(false);
+                  setPaymentSessionUrl('');
+                }}
+              >
+                <Text style={styles.payQRBackTxt}>←</Text>
+              </Pressable>
+              <Text style={styles.payQRTitle}>Thanh toán chuyển khoản</Text>
+              <View style={styles.payQRBackBtn} />
+            </View>
+
+            <ScrollView contentContainerStyle={styles.payQRContent}>
+              {/* Timer */}
+              <View style={[styles.payQRTimerRow, paymentTimerExpired && styles.payQRTimerRowExpired]}>
+                <Text style={styles.payQRTimerLabel}>
+                  {paymentTimerExpired ? 'Đã hết thời gian' : 'Thời gian còn lại'}
+                </Text>
+                <Text style={[styles.payQRTimerText, paymentTimerExpired && styles.payQRTimerTextExpired]}>
+                  {String(Math.floor(paymentTimerSeconds / 60)).padStart(2, '0')}:{String(paymentTimerSeconds % 60).padStart(2, '0')}
+                </Text>
+              </View>
+
+              {/* Amount summary */}
+              <View style={styles.payQRAmountCard}>
+                <Text style={styles.payQRAmountLabel}>Tổng phải trả</Text>
+                <Text style={styles.payQRAmountValue}>{discountedBookingTotalPrice.toLocaleString('vi-VN')} VND</Text>
+                <View style={styles.payQRBreakdown}>
+                  <View style={styles.payQRBreakRow}>
+                    <Text style={styles.payQRBreakLabel}>Giá vé ({passengerCount} khách)</Text>
+                    <Text style={styles.payQRBreakValue}>{(selectedFareOption?.totalPrice || selectedJourneyPricePerPassenger).toLocaleString('vi-VN')} VND</Text>
+                  </View>
+                  {selectedSeatFee > 0 && (
+                    <View style={styles.payQRBreakRow}>
+                      <Text style={styles.payQRBreakLabel}>Phí chọn ghế</Text>
+                      <Text style={styles.payQRBreakValue}>{selectedSeatFee.toLocaleString('vi-VN')} VND</Text>
+                    </View>
+                  )}
+                  {selectedBaggageAddOn.fee > 0 && (
+                    <View style={styles.payQRBreakRow}>
+                      <Text style={styles.payQRBreakLabel}>Hành lý thêm</Text>
+                      <Text style={styles.payQRBreakValue}>{selectedBaggageAddOn.fee.toLocaleString('vi-VN')} VND</Text>
+                    </View>
+                  )}
+                  <View style={styles.payQRBreakRow}>
+                    <Text style={styles.payQRBreakLabel}>Bảo hiểm du lịch</Text>
+                    <Text style={styles.payQRBreakValue}>{insuranceFee.toLocaleString('vi-VN')} VND</Text>
+                  </View>
+                  <View style={styles.payQRBreakRow}>
+                    <Text style={styles.payQRBreakLabel}>Tổng tiền</Text>
+                    <Text style={styles.payQRBreakValue}>{bookingTotalPrice.toLocaleString('vi-VN')} VND</Text>
+                  </View>
+                  {promoApplied ? (
+                    <View style={styles.payQRBreakRow}>
+                      <Text style={styles.payQRBreakLabel}>Mã giảm giá {activePromoDetails?.code}</Text>
+                      <Text style={styles.payQRBreakValue}>-{promoDiscountAmount.toLocaleString('vi-VN')} VND</Text>
+                    </View>
+                  ) : null}
+                  <View style={[styles.payQRBreakRow, styles.payQRBreakTotalRow]}>
+                    <Text style={styles.payQRBreakLabelTotal}>Tổng phải trả</Text>
+                    <Text style={styles.payQRBreakValueTotal}>{discountedBookingTotalPrice.toLocaleString('vi-VN')} VND</Text>
+                  </View>
+                </View>
+              </View>
+
+              {/* QR Code section */}
+              <View style={styles.payQRCodeSection}>
+                <View style={[styles.payQRCodeWrap, paymentTimerExpired && styles.payQRCodeBlurred]}>
+                  <QRCode
+                    value={(() => {
+                      if (paymentSessionUrl) return paymentSessionUrl;
+                      const raw = buildVietQR(
+                        '970422',
+                        '0399399339',
+                        discountedBookingTotalPrice,
+                        `${[selectedDepartFlight?.flightCode, selectedReturnFlight?.flightCode].filter(Boolean).join('+')} ${contactForm.phone || authenticatedUser?.phone || ''}`.trim(),
+                      );
+                      const gatewayBase = API_BASE_URL && API_BASE_URL.includes(':3000') ? API_BASE_URL.replace(':3000', ':8787') : API_BASE_URL;
+                      const booking = pendingBookingCode || (pendingBooking && pendingBooking.bookingCode) || '';
+                      const amount = discountedBookingTotalPrice || '';
+                      return /^https?:\/\//i.test(raw)
+                        ? raw
+                        : `${gatewayBase}/confirm?payload=${encodeURIComponent(raw)}&booking=${encodeURIComponent(booking)}&amount=${encodeURIComponent(amount)}`;
+                    })()}
+                    size={200}
+                    color="#0f172a"
+                    backgroundColor="#ffffff"
+                  />
+                    {paymentTimerExpired && (
+                      <View style={styles.payQRExpiredOverlay}>
+                        <Text style={styles.payQRExpiredIcon}>⏱</Text>
+                        <Text style={styles.payQRExpiredText}>Đã quá thời gian thanh toán</Text>
+                        <Pressable
+                          style={styles.payQRRetryBtn}
+                          onPress={() => {
+                            setPaymentTimerExpired(false);
+                            setPaymentTimerSeconds(600);
+                            if (paymentTimerRef2.current) clearInterval(paymentTimerRef2.current);
+                            let secs = 600;
+                            paymentTimerRef2.current = setInterval(() => {
+                              secs -= 1;
+                              setPaymentTimerSeconds(secs);
+                              if (secs <= 0) {
+                                clearInterval(paymentTimerRef2.current);
+                                paymentTimerRef2.current = null;
+                                setPaymentTimerExpired(true);
+                              }
+                            }, 1000);
+                          }}
+                        >
+                          <Text style={styles.payQRRetryTxt}>↺ Quay lại thanh toán</Text>
+                        </Pressable>
+                        <Pressable
+                          style={styles.payQRCancelBtn}
+                          onPress={() => {
+                            setPaymentQRVisible(false);
+                            resetToHome();
+                          }}
+                        >
+                          <Text style={styles.payQRCancelTxt}>Hủy đặt vé</Text>
+                        </Pressable>
+                      </View>
+                    )}
+                </View>
+                <Text style={styles.payQRHint}>Quét mã QR để chuyển khoản</Text>
+                <Text style={styles.payQRBankInfo}>Ngân hàng: MB Bank · STK: 0399399339</Text>
+                <Text style={styles.payQRBankInfo}>Nội dung: {[selectedDepartFlight?.flightCode, selectedReturnFlight?.flightCode].filter(Boolean).join('+')} {contactForm.phone || authenticatedUser?.phone || ''}</Text>
+              </View>
+            </ScrollView>
+          </SafeAreaView>
+        </Modal>
+
+        {/* ── FaceAuthModal (native biometrics) ── */}
+        <FaceAuthModal
+          visible={faceAuthVisible}
+          mode={faceAuthMode}
+          account={
+            faceAuthMode === "login"
+              ? { phone: faceIdPhone }
+              : authenticatedUser || { name: authName, phone: authPhone }
+          }
+          onSuccess={(phone) => {
+            setFaceAuthVisible(false);
+            if (faceAuthMode === "register") {
+              setFaceIdEnabled(true);
+              setFaceIdPhone(phone || authenticatedUser?.phone);
+              setFaceIdPromptDismissedPhone(phone || authenticatedUser?.phone || null);
+              setStatusMessage("Đã bật Face ID! Lần sau bấm icon khuôn mặt để đăng nhập.");
+            } else if (faceAuthMode === "login") {
+              // Tìm tài khoản theo phone đã lưu trong biometric
+              biometricService.getStatus().then(({ phone: savedPhone }) => {
+                const acct = registeredAccounts.find((a) => a.phone === savedPhone);
+                if (acct) {
+                  setAuthenticatedUser(acct);
+                  setContactForm((c) => ({ ...c, fullName: acct.name || c.fullName, phone: acct.phone || c.phone }));
+                  setAuthModalVisible(false);
+                  setStatusMessage(`Xác minh thành công! Xin chào, ${acct.name}.`);
+                } else {
+                  setStatusMessage("Không tìm thấy tài khoản. Vui lòng đăng nhập bằng số điện thoại.");
+                }
+              });
+            }
+          }}
+          onCancel={() => setFaceAuthVisible(false)}
+        />
+
+        {/* ── Settings modal ── */}
+        <Modal
+          visible={settingsVisible}
+          animationType="slide"
+          onRequestClose={closeSettingsPage}
+        >
+          <View style={styles.settingsPage}>
+            <View style={styles.settingsHeader}>
+              <Pressable style={styles.settingsHeaderBack} onPress={closeSettingsPage}>
+                <Text style={styles.settingsHeaderBackText}>←</Text>
+              </Pressable>
+              <Text style={styles.settingsHeaderTitle}>Cài đặt</Text>
+              <View style={styles.settingsHeaderBack} />
+            </View>
+
+            <ScrollView style={styles.settingsScroll} contentContainerStyle={styles.settingsContent}>
+              {/* Bảo mật */}
+              <Text style={styles.settingsSectionLabel}>Bảo mật & Xác thực</Text>
+
+              <View style={styles.settingsCard}>
+                <View style={styles.settingsRow}>
+                  <View style={styles.settingsRowLeft}>
+                    <View style={styles.settingsRowIconWrap}>
+                      <FaceIdGlyph active={isFaceIdEnabledForPhone(authenticatedUser?.phone)} compact size={0.72} />
+                    </View>
+                    <View>
+                      <Text style={styles.settingsRowTitle}>Đăng nhập bằng Face ID</Text>
+                      <Text style={styles.settingsRowSub}>
+                        {isFaceIdEnabledForPhone(authenticatedUser?.phone)
+                          ? `Đang bật · Tài khoản: (+84) ${faceIdPhone}`
+                          : biometricAvailable
+                          ? "Chưa bật · Thiết bị hỗ trợ"
+                          : "Thiết bị không hỗ trợ sinh trắc học"}
+                      </Text>
+                    </View>
+                  </View>
+                  {biometricAvailable && (
+                    <Pressable
+                      style={[
+                        styles.settingsToggle,
+                        isFaceIdEnabledForPhone(authenticatedUser?.phone) && styles.settingsToggleOn,
+                      ]}
+                      onPress={() => {
+                        const isActiveForCurrentUser = isFaceIdEnabledForPhone(authenticatedUser?.phone);
+                        if (isActiveForCurrentUser) {
+                          biometricService.disable().then(() => {
+                            setFaceIdEnabled(false);
+                            setFaceIdPhone(null);
+                            setStatusMessage("Đã tắt đăng nhập bằng Face ID.");
+                          });
+                        } else {
+                          if (!authenticatedUser) {
+                            closeSettingsPage();
+                            setStatusMessage("Vui lòng đăng nhập trước khi bật Face ID.");
+                            openAuthModal("login");
+                            return;
+                          }
+                          setFaceAuthMode("register");
+                          setFaceAuthVisible(true);
+                        }
+                      }}
+                    >
+                      <View
+                        style={[
+                          styles.settingsToggleThumb,
+                          isFaceIdEnabledForPhone(authenticatedUser?.phone) && styles.settingsToggleThumbOn,
+                        ]}
+                      />
+                    </Pressable>
+                  )}
+                </View>
+
+                {isFaceIdEnabledForPhone(authenticatedUser?.phone) && (
+                  <Pressable
+                    style={styles.settingsDestructiveRow}
+                    onPress={() => {
+                      biometricService.disable().then(() => {
+                        setFaceIdEnabled(false);
+                        setFaceIdPhone(null);
+                        setStatusMessage("Đã xóa đăng ký Face ID.");
+                      });
+                    }}
+                  >
+                    <Text style={styles.settingsDestructiveText}>Xóa đăng ký Face ID</Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {/* Ngôn ngữ */}
+              <Text style={styles.settingsSectionLabel}>Hiển thị</Text>
+              <View style={styles.settingsCard}>
+                <View style={styles.settingsRow}>
+                  <View style={styles.settingsRowLeft}>
+                    <Text style={styles.settingsRowIcon}>🌐</Text>
+                    <View>
+                      <Text style={styles.settingsRowTitle}>Ngôn ngữ</Text>
+                      <Text style={styles.settingsRowSub}>Tiếng Việt</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.settingsRowArrow}>›</Text>
+                </View>
+              </View>
+
+              {/* Tài khoản */}
+              {authenticatedUser && (
+                <>
+                  <Text style={styles.settingsSectionLabel}>Tài khoản</Text>
+                  <View style={styles.settingsCard}>
+                    <View style={styles.settingsRow}>
+                      <View style={styles.settingsRowLeft}>
+                        <Text style={styles.settingsRowIcon}>👤</Text>
+                        <View>
+                          <Text style={styles.settingsRowTitle}>{authenticatedUser.name}</Text>
+                          <Text style={styles.settingsRowSub}>(+84) {authenticatedUser.phone}</Text>
+                        </View>
+                      </View>
+                    </View>
+                    <Pressable
+                      style={styles.settingsDestructiveRow}
+                      onPress={() => {
+                          setSettingsVisible(false);
+                        logoutAccount();
+                      }}
+                    >
+                      <Text style={styles.settingsDestructiveText}>Đăng xuất</Text>
+                    </Pressable>
+                  </View>
+                </>
+              )}
+            </ScrollView>
+          </View>
+        </Modal>
+
+        {/* Promo Wallet Modal */}
+        <Modal visible={promoWalletVisible} animationType="slide" onRequestClose={() => setPromoWalletVisible(false)}>
+          <SafeAreaView style={styles.promoWalletPage}>
+            <View style={styles.promoWalletHeader}>
+              <Pressable onPress={() => setPromoWalletVisible(false)} style={styles.promoWalletBack}>
+                <Text style={styles.promoWalletBackText}>←</Text>
+              </Pressable>
+              <Text style={styles.promoWalletTitle}>Ví mã giảm giá</Text>
+              <View style={styles.promoWalletBack} />
+            </View>
+            <ScrollView contentContainerStyle={styles.promoWalletContent}>
+              {collectedPromoCodes.length === 0 ? (
+                <Text style={styles.promoWalletEmpty}>Bạn chưa có mã nào trong ví.</Text>
+              ) : (
+                collectedPromoCodes.map((c) => (
+                  <View key={c} style={styles.promoWalletRow}>
+                    <Text style={styles.promoWalletCode}>{c}</Text>
+                    <View style={styles.promoWalletActions}>
+                      <Pressable
+                        style={styles.promoWalletUse}
+                        onPress={() => {
+                          // Prefill promo input but do not apply here — applying only allowed on payment screen
+                          setPromoInput(c);
+                          setPromoWalletVisible(false);
+                          setStatusMessage(`Mã ${c} đã được chọn. Vui lòng áp mã trên trang thanh toán để kích hoạt.`);
+                        }}
+                      >
+                        <Text style={styles.promoWalletUseText}>Chọn</Text>
+                      </Pressable>
+                      <Pressable
+                        style={styles.promoWalletDelete}
+                        onPress={() => {
+                          setCollectedPromoCodes((prev) => prev.filter((x) => x !== c));
+                        }}
+                      >
+                        <Text style={styles.promoWalletDeleteText}>Xóa</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))
+              )}
+            </ScrollView>
+          </SafeAreaView>
+        </Modal>
+
+        {/* ── Airline Forecast Modal ── */}
+        <Modal
+          visible={airlineForecastVisible}
+          animationType="slide"
+          onRequestClose={() => setAirlineForecastVisible(false)}
+        >
+          <SafeAreaView style={styles.forecastSafe}>
+            <StatusBar barStyle="light-content" />
+            <View style={styles.forecastHeader}>
+              <Pressable onPress={() => setAirlineForecastVisible(false)} style={styles.forecastBackBtn}>
+                <Text style={styles.forecastBackTxt}>←</Text>
+              </Pressable>
+              <Text style={styles.forecastTitle}>Dự đoán giá theo hãng</Text>
+              <View style={styles.forecastBackBtn} />
+            </View>
+            <ScrollView contentContainerStyle={styles.forecastContent} showsVerticalScrollIndicator={false}>
+              <Text style={styles.forecastSubtitle}>
+                {listFrom && listTo ? `${listFrom} → ${listTo}` : 'Tất cả tuyến'}
+                {listDate ? ` · từ ${listDate}` : ''}
+              </Text>
+              {/* Per-airline cards */}
+              {(() => {
+                const airlineMap = {};
+                (filteredResults.length > 0 ? filteredResults : featuredFlights).forEach((f) => {
+                  if (!airlineMap[f.airline] || f.price < airlineMap[f.airline].price) {
+                    airlineMap[f.airline] = f;
+                  }
+                });
+                const airlines = Object.values(airlineMap);
+                if (airlines.length === 0) {
+                  return <Text style={styles.forecastEmpty}>Chưa có dữ liệu chuyến bay.</Text>;
+                }
+                const AIRLINE_COLORS = {
+                  'Vietnam Airlines': '#1d4ed8',
+                  'VietJet Air': '#ef4444',
+                  'Bamboo Airways': '#16a34a',
+                  'Vietravel Airlines': '#7c3aed',
+                };
+                return airlines.map((flight) => {
+                  const pred = predictPrice({
+                    fromCode: flight.fromCode || '',
+                    toCode: flight.toCode || '',
+                    airline: flight.airline || '',
+                    departureDate: flight.departureDate || new Date().toISOString().split('T')[0],
+                    daysBeforeDeparture: 14,
+                    classType: 'economy',
+                    currentPrice: flight.price || 0,
+                  });
+                  const pts = (pred?.predictedPrices || []).slice(0, 7);
+                  const color = AIRLINE_COLORS[flight.airline] || '#374151';
+                  const prices = pts.map((p) => p.price);
+                  const maxP = Math.max(...prices, flight.price || 1);
+                  const minP = Math.min(...prices, flight.price || 0);
+                  const range = maxP - minP || 1;
+                  const trendIcon = pred?.trend === 'rising' ? '⬆' : pred?.trend === 'falling' ? '⬇' : '→';
+                  const trendColor = pred?.trend === 'rising' ? '#ef4444' : pred?.trend === 'falling' ? '#16a34a' : '#6b7280';
+                  return (
+                    <View key={flight.airline} style={styles.forecastCard}>
+                      <View style={styles.forecastCardHeader}>
+                        <View style={[styles.forecastAirlineDot, { backgroundColor: color }]} />
+                        <Text style={styles.forecastAirlineName}>{flight.airline}</Text>
+                        <Text style={[styles.forecastTrendBadge, { color: trendColor }]}>{trendIcon} {pred?.trend === 'rising' ? 'Tăng' : pred?.trend === 'falling' ? 'Giảm' : 'Ổn định'}</Text>
+                      </View>
+                      <Text style={styles.forecastCurrentPrice}>
+                        Hiện tại: {(flight.price || 0).toLocaleString('vi-VN')} đ
+                      </Text>
+                      {/* 7-day bar sparkline */}
+                      <View style={styles.forecastChartRow}>
+                        {pts.map((pt, idx) => {
+                          const barH = Math.max(4, Math.round(((pt.price - minP) / range) * 56));
+                          const isMin = pt.price === Math.min(...prices);
+                          return (
+                            <View key={idx} style={styles.forecastBarWrap}>
+                              <View style={[styles.forecastBar, { height: barH, backgroundColor: isMin ? '#16a34a' : color, opacity: 0.85 }]} />
+                              <Text style={styles.forecastBarLabel}>
+                                {new Date(pt.date).getDate()}/{new Date(pt.date).getMonth() + 1}
+                              </Text>
+                            </View>
+                          );
+                        })}
+                      </View>
+                      <Text style={styles.forecastBestTime}>
+                        {pred?.recommendation || ''}
+                      </Text>
+                    </View>
+                  );
+                });
+              })()}
+            </ScrollView>
+          </SafeAreaView>
+        </Modal>
+
+        {priceWidgetFlight && (
+          <PricePredictionWidget
+            visible={!!priceWidgetFlight}
+            flight={priceWidgetFlight}
+            onClose={() => setPriceWidgetFlight(null)}
+            onBook={() => {
+              setPriceWidgetFlight(null);
+              handleSelectFlightResult(priceWidgetFlight);
+            }}
+          />
+        )}
 
         <Modal
           transparent
@@ -3346,122 +4997,6 @@ function AppContent() {
               </View>
             </View>
           </View>
-        </Modal>
-
-        <Modal
-          visible={adultFormVisible}
-          animationType="slide"
-          onRequestClose={closeAdultPassengerForm}
-        >
-          <SafeAreaView style={styles.adultFormSafeArea}>
-            <StatusBar barStyle="light-content" />
-
-            <View style={styles.adultFormHeader}>
-              <Pressable onPress={closeAdultPassengerForm} style={styles.adultFormCloseBtn}>
-                <Text style={styles.adultFormCloseText}>×</Text>
-              </Pressable>
-              <Text style={styles.adultFormTitle}>Người lớn 1</Text>
-              <View style={styles.adultFormCloseBtn} />
-            </View>
-
-            <ScrollView
-              style={styles.adultFormScroll}
-              contentContainerStyle={styles.adultFormContent}
-              showsVerticalScrollIndicator={false}
-            >
-              <View style={styles.adultGuideCard}>
-                <Text style={styles.adultGuideTitle}>Thông tin hành khách</Text>
-                <Text style={styles.adultGuideText}>
-                  · Vui lòng nhập tên bằng tiếng Anh không dấu (không có ký tự đặc biệt), chính xác như trên giấy tờ tùy thân.
-                </Text>
-                <Text style={styles.adultGuideText}>
-                  · Đối với du lịch nước ngoài, hộ chiếu cần còn hiệu lực ít nhất 6 tháng sau ngày khởi hành.
-                </Text>
-              </View>
-
-              <View style={styles.adultFieldBlock}>
-                <Pressable style={styles.adultSelectField} onPress={openGenderPicker}>
-                  <View>
-                    <Text style={styles.adultSelectLabel}>Giới tính</Text>
-                    <Text
-                      style={[
-                        styles.adultSelectValue,
-                        !adultForm.gender && styles.adultSelectValuePlaceholder,
-                      ]}
-                    >
-                      {adultForm.gender || "Chọn giới tính"}
-                    </Text>
-                  </View>
-                  <Text style={styles.adultSelectChevron}>⌄</Text>
-                </Pressable>
-
-                <TextInput
-                  value={adultForm.lastName}
-                  onChangeText={(value) => updateAdultFormField("lastName", value)}
-                  placeholder="Họ (vd: NGUYEN)"
-                  placeholderTextColor="#9ca3af"
-                  style={styles.adultFieldInput}
-                />
-                <Text style={styles.adultFieldHint}>như trên CMND (không dấu)</Text>
-
-                <TextInput
-                  value={adultForm.firstName}
-                  onChangeText={(value) => updateAdultFormField("firstName", value)}
-                  placeholder="Chữ đệm và tên (vd: VAN ANH)"
-                  placeholderTextColor="#9ca3af"
-                  style={styles.adultFieldInput}
-                />
-                <Text style={styles.adultFieldHint}>như trên CMND (không dấu)</Text>
-
-                <TextInput
-                  value={adultForm.birthday}
-                  onChangeText={(value) => updateAdultFormField("birthday", value)}
-                  placeholder="Ngày sinh"
-                  placeholderTextColor="#9ca3af"
-                  style={styles.adultFieldInput}
-                />
-                <Text style={styles.adultFieldHint}>Hành khách người lớn (trên 12 tuổi)</Text>
-
-                <Pressable style={styles.adultSelectField} onPress={openCountryPicker}>
-                  <View>
-                    <Text style={styles.adultSelectLabel}>Quốc tịch</Text>
-                    <Text
-                      style={[
-                        styles.adultSelectValue,
-                        !adultForm.nationality && styles.adultSelectValuePlaceholder,
-                      ]}
-                    >
-                      {adultForm.nationality || "Chọn quốc tịch"}
-                    </Text>
-                  </View>
-                  <Text style={styles.adultSelectChevron}>⌄</Text>
-                </Pressable>
-
-                <TextInput
-                  value={adultForm.idNumber}
-                  onChangeText={(value) => updateAdultFormField("idNumber", value)}
-                  placeholder="Số căn cước công dân"
-                  placeholderTextColor="#9ca3af"
-                  style={styles.adultFieldInput}
-                />
-                <Text style={styles.adultFieldHint}>
-                  Đối với hành khách là trẻ em hoặc trẻ sơ sinh, vui lòng nhập giấy tờ tùy thân của người giám hộ đi cùng trẻ.
-                </Text>
-              </View>
-            </ScrollView>
-
-            <View style={styles.adultFormBottomBar}>
-              <Pressable
-                style={styles.adultFormSaveBtn}
-                onPress={() => {
-                  setStatusMessage("Đã lưu thông tin hành khách Người lớn 1.");
-                  closeAdultPassengerForm();
-                }}
-              >
-                <Text style={styles.adultFormSaveText}>Lưu</Text>
-              </Pressable>
-            </View>
-          </SafeAreaView>
         </Modal>
 
         <Modal
@@ -3513,13 +5048,21 @@ function AppContent() {
                   />
                   <TextInput
                     value={contactForm.phone}
-                    onChangeText={(value) => updateContactFormField("phone", value)}
-                    placeholder="Điện thoại di động"
+                    onChangeText={(value) => updateContactFormField("phone", value.replace(/\D/g, "").slice(0, 10))}
+                    placeholder="Điện thoại di động (VD: 0912345678)"
                     placeholderTextColor="#c4c4c4"
                     keyboardType="phone-pad"
-                    style={[styles.contactInput, styles.contactInputPhone]}
+                    maxLength={10}
+                    style={[
+                      styles.contactInput,
+                      styles.contactInputPhone,
+                      contactForm.phone.length > 0 && !isValidVNPhone(contactForm.phone) && styles.contactInputError,
+                    ]}
                   />
                 </View>
+                {contactForm.phone.length > 0 && !isValidVNPhone(contactForm.phone) ? (
+                  <Text style={styles.contactErrorText}>Số điện thoại không hợp lệ (VD: 0912345678)</Text>
+                ) : null}
 
                 <TextInput
                   value={contactForm.email}
@@ -3551,7 +5094,7 @@ function AppContent() {
             <View style={styles.bookingSheet}>
               <View style={styles.bookingHandle} />
               <View style={styles.bookingHeaderRow}>
-                <Text style={styles.bookingHeaderTitle}>Thông tin đặt chỗ</Text>
+                <Text style={styles.bookingHeaderTitle}>Xác nhận & Đặt vé</Text>
                 <Pressable style={styles.bookingCloseBtn} onPress={backToTravelerFromBooking}>
                   <Text style={styles.bookingCloseText}>×</Text>
                 </Pressable>
@@ -3633,7 +5176,15 @@ function AppContent() {
                             </View>
 
                             <View style={styles.bookingDurationRow}>
-                              <Text style={styles.bookingDurationText}>Thời gian bay: 2h 10m</Text>
+                              <Text style={styles.bookingDurationText}>
+                                {(() => {
+                                  const dep = new Date(`${flight.departureDate}T${flight.departureTime}:00`);
+                                  const arr = new Date(`${flight.departureDate}T${flight.arrivalTime}:00`);
+                                  if (arr < dep) arr.setDate(arr.getDate() + 1);
+                                  const mins = Math.max(0, Math.round((arr - dep) / 60000));
+                                  return `Thời gian bay: ${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, "0")}m`;
+                                })()}
+                              </Text>
                             </View>
 
                             <View style={styles.bookingTimelineItem}>
@@ -3674,7 +5225,7 @@ function AppContent() {
                       <Text style={styles.bookingInsuranceDesc}>
                         Hỗ trợ chuyến đi trễ, hủy chuyến và tai nạn cá nhân.
                       </Text>
-                      <Text style={styles.bookingInsurancePrice}>196.400 VND</Text>
+                      <Text style={styles.bookingInsurancePrice}>{insuranceFee.toLocaleString("vi-VN")} VND</Text>
                     </View>
                   </>
                 )}
@@ -3684,17 +5235,35 @@ function AppContent() {
                 </View>
                 <View style={styles.bookingPassengerInfoRow}>
                   <View>
-                    <Text style={styles.bookingPassengerName}>{primaryTravelerName}</Text>
+                    <Text style={styles.bookingPassengerName}>
+                      {primaryTravelerName || contactForm.fullName || authenticatedUser?.name || "—"}
+                    </Text>
                     <Text style={styles.bookingPassengerSub}>Ngày sinh</Text>
-                    <Text style={styles.bookingPassengerSub}>KTP</Text>
-                    <Text style={styles.bookingPassengerSub}>Hành lý SGN - HAN</Text>
-                    <Text style={styles.bookingPassengerSub}>Ghế SGN - HAN</Text>
+                    <Text style={styles.bookingPassengerSub}>CMND/CCCD</Text>
+                    {selectedLegFlights.map((leg) => (
+                      <Text key={`bl-${leg.id}`} style={styles.bookingPassengerSub}>
+                        Hành lý {leg.flight.fromCode} → {leg.flight.toCode}
+                      </Text>
+                    ))}
+                    {selectedLegFlights.map((leg) => (
+                      <Text key={`bs-${leg.id}`} style={styles.bookingPassengerSub}>
+                        Ghế {leg.flight.fromCode} → {leg.flight.toCode}
+                      </Text>
+                    ))}
                   </View>
                   <View style={styles.bookingPassengerValueWrap}>
-                    <Text style={styles.bookingPassengerValue}>{adultForm.birthday || "09 thg 6 2005"}</Text>
-                    <Text style={styles.bookingPassengerValue}>{adultForm.idNumber || "0305004618"}</Text>
-                    <Text style={styles.bookingPassengerValue}>{totalCheckedBaggageKg} kg</Text>
-                    <Text style={styles.bookingPassengerValue}>{confirmedSeatSelection.depart || "9C"}</Text>
+                    <Text style={styles.bookingPassengerValue}>{primaryPassengerForm.birthday || "—"}</Text>
+                    <Text style={styles.bookingPassengerValue}>{primaryPassengerForm.idNumber || "—"}</Text>
+                    {selectedLegFlights.map((leg, i) => (
+                      <Text key={`bv-${leg.id}`} style={styles.bookingPassengerValue}>{totalCheckedBaggageKg} kg</Text>
+                    ))}
+                    {selectedLegFlights.map((leg, i) => (
+                      <Text key={`sv-${leg.id}`} style={styles.bookingPassengerValue}>
+                        {i === 0
+                          ? (confirmedSeatSelection.depart?.join(', ') || "Chưa chọn")
+                          : (confirmedSeatSelection.return?.join(', ') || "Chưa chọn")}
+                      </Text>
+                    ))}
                   </View>
                 </View>
 
@@ -3706,8 +5275,10 @@ function AppContent() {
                   <Text style={styles.bookingPriceValue}>{(selectedFareOption?.totalPrice || selectedJourneyPricePerPassenger).toLocaleString("vi-VN")} VND</Text>
                 </View>
                 <View style={styles.bookingPriceRow}>
-                  <Text style={styles.bookingPriceLabel}>Hành lý SGN - HAN</Text>
-                  <Text style={styles.bookingPriceValue}>{selectedBaggageAddOn.fee.toLocaleString("vi-VN")} VND</Text>
+                  <Text style={styles.bookingPriceLabel}>
+                    Hành lý {selectedLegFlights[0]?.flight.fromCode || ""}{selectedLegFlights[0] ? ` → ${selectedLegFlights[0].flight.toCode}` : ""}
+                  </Text>
+                  <Text style={styles.bookingPriceValue}>{selectedBaggageAddOn.fee > 0 ? `${selectedBaggageAddOn.fee.toLocaleString("vi-VN")} VND` : "MIỄN PHÍ"}</Text>
                 </View>
                 <View style={styles.bookingPriceRow}>
                   <Text style={styles.bookingPriceLabel}>Phí chọn ghế</Text>
@@ -3718,63 +5289,94 @@ function AppContent() {
                   <Text style={styles.bookingPriceValue}>{insuranceFee.toLocaleString("vi-VN")} VND</Text>
                 </View>
                 <View style={styles.bookingTotalRow}>
-                  <Text style={styles.bookingTotalLabel}>Tổng giá tiền</Text>
+                  <Text style={styles.bookingTotalLabel}>Tổng tiền</Text>
                   <Text style={styles.bookingTotalValue}>{bookingTotalPrice.toLocaleString("vi-VN")} VND</Text>
                 </View>
 
-                <View style={styles.bookingRewardRow}>
-                  <Text style={styles.bookingRewardText}>
-                    Tài khoản này ({contactForm.email || "wmxrdqh2f8@privaterelay.appleid.com"}) sẽ được tích 3.007 Xu
-                  </Text>
+                {promoApplied ? (
+                  <View style={styles.bookingPromoRow}>
+                    <Text style={styles.bookingPromoLabel}>Mã giảm giá {activePromoDetails?.code}</Text>
+                    <Text style={styles.bookingPromoValue}>-{promoDiscountAmount.toLocaleString("vi-VN")} VND</Text>
+                  </View>
+                ) : null}
+
+                <View style={styles.bookingTotalRow}>
+                  <Text style={styles.bookingTotalLabel}>Tổng phải trả</Text>
+                  <Text style={styles.bookingTotalValue}>{discountedBookingTotalPrice.toLocaleString("vi-VN")} VND</Text>
                 </View>
+
+                {/* Promo use area on booking confirmation (apply only here or in payment) */}
+                <View style={styles.bookingUsePromoSection}>
+                  <Text style={styles.bookingUsePromoLabel}>Sử dụng mã giảm giá</Text>
+                  <View style={styles.bookingUsePromoRow}>
+                    <TextInput
+                      style={styles.bookingPromoInput}
+                      placeholder="Nhập mã hoặc chọn mã trong ví"
+                      placeholderTextColor="#9ca3af"
+                      value={promoInput}
+                      onChangeText={setPromoInput}
+                    />
+                    <Pressable
+                      style={[styles.bookingPromoApplyBtn, promoApplied && styles.bookingPromoApplyBtnSuccess]}
+                      onPress={() => {
+                        applyPromoByCode(promoInput);
+                      }}
+                    >
+                      <Text style={[styles.bookingPromoApplyText, promoApplied && styles.bookingPromoApplyTextSuccess]}>
+                        {promoApplied ? 'Đã áp' : 'Áp mã'}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {collectedPromoCodes.length > 0 && (
+                    <View style={styles.bookingPromoChipsRow}>
+                      {applicableCollectedPromos.map((promo) => (
+                        <Pressable
+                          key={`bk-${promo.code}`}
+                          style={styles.promoChip}
+                          onPress={() => {
+                            applyPromoByCode(promo.code);
+                          }}
+                        >
+                          <Text style={styles.promoChipText}>{promo.code}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  )}
+                </View>
+
+                {(contactForm.email || authenticatedUser?.email) ? (
+                  <View style={styles.bookingRewardRow}>
+                    <Text style={styles.bookingRewardText}>
+                      Tài khoản {contactForm.email || authenticatedUser.email} sẽ được tích điểm thưởng chuyến bay này.
+                    </Text>
+                  </View>
+                ) : null}
               </ScrollView>
 
               <View style={styles.bookingConfirmWrap}>
-                <Pressable style={styles.bookingConfirmButton} onPress={closeBookingInfoModal}>
-                  <Text style={styles.bookingConfirmText}>Xác nhận</Text>
-                </Pressable>
                 <Pressable
-                  style={[styles.bookingConfirmButton, { backgroundColor: '#22c55e', marginTop: 12 }]}
-                  onPress={() => {
-                    const flight = selectedDepartFlight || selectedLegFlights[0]?.flight;
-                    const bookingCode =
-                      "MB" + String(Date.now()).slice(-8);
-                    const passengerName =
-                      (adultForm.lastName + " " + adultForm.firstName).trim() ||
-                      contactForm.email ||
-                      contactForm.fullName ||
-                      "Khach hang";
-                    const userFlight = flight
-                      ? {
-                          flightId: flight.flightCode || bookingCode,
-                          from: flight.fromCode || flight.from || "",
-                          to: flight.toCode || flight.to || "",
-                          departureTime: flight.departureDate
-                            ? `${flight.departureDate}T${flight.departureTime || "00:00"}:00`
-                            : flight.departureTime || "",
-                          arrivalTime: flight.arrivalTime || "",
-                          price: Number(flight.price || bookingTotalPrice || 0),
-                          airline: flight.airline || "",
-                        }
-                      : null;
-                    const userBooking = {
-                      bookingCode,
-                      passenger: passengerName,
-                      flightId: userFlight ? userFlight.flightId : "",
-                      status: "reserved",
-                      latestEvent: "Vua tao booking tu MayBay",
-                      reason: "Cho thanh toan",
-                    };
-                    setPendingBooking(userBooking);
-                    setPendingFlight(userFlight);
-                    setPendingBookingCode(bookingCode);
+                  style={[styles.bookingConfirmButton, { backgroundColor: '#22c55e' }]}
+                  onPress={async () => {
                     setBookingInfoVisible(false);
-                    setTravelerInfoVisible(false);
-                    setAdultFormVisible(false);
-                    setContactFormVisible(false);
-                    setFareSelectionVisible(false);
-                    setSeatFormVisible(false);
-                    setActiveBottomTab("payment");
+                    setPaymentTimerSeconds(600);
+                    setPaymentTimerExpired(false);
+                    if (paymentTimerRef2.current) clearInterval(paymentTimerRef2.current);
+
+                    // Create payment session first; then show QR modal so it points to confirmUrl
+                    await createPaymentSession();
+
+                    setPaymentQRVisible(true);
+                    let secs = 600;
+                    paymentTimerRef2.current = setInterval(() => {
+                      secs -= 1;
+                      setPaymentTimerSeconds(secs);
+                      if (secs <= 0) {
+                        clearInterval(paymentTimerRef2.current);
+                        paymentTimerRef2.current = null;
+                        setPaymentTimerExpired(true);
+                      }
+                    }, 1000);
                   }}
                 >
                   <Text style={styles.bookingConfirmText}>Thanh toán</Text>
@@ -3786,83 +5388,6 @@ function AppContent() {
         ) : null}
 
         <Modal
-          transparent
-          visible={genderPickerVisible}
-          animationType="slide"
-          onRequestClose={closeGenderPicker}
-        >
-          <View style={styles.pickerOverlay}>
-            <Pressable style={styles.pickerBackdrop} onPress={closeGenderPicker} />
-            <View style={styles.genderSheet}>
-              <View style={styles.genderSheetHandle} />
-              <Text style={styles.genderSheetTitle}>Giới tính</Text>
-
-              {[
-                { label: "Nam", value: "Nam" },
-                { label: "Nữ", value: "Nữ" },
-              ].map((option) => {
-                const active = adultForm.gender === option.value;
-                return (
-                  <Pressable
-                    key={option.value}
-                    style={styles.genderOptionRow}
-                    onPress={() => selectGender(option.value)}
-                  >
-                    <Text style={styles.genderOptionRadio}>{active ? "◉" : "◯"}</Text>
-                    <Text style={styles.genderOptionText}>{option.label}</Text>
-                  </Pressable>
-                );
-              })}
-
-              <Pressable style={styles.genderDoneButton} onPress={closeGenderPicker}>
-                <Text style={styles.genderDoneButtonText}>Hoàn tất</Text>
-              </Pressable>
-            </View>
-          </View>
-        </Modal>
-
-        <Modal
-          visible={countryPickerVisible}
-          animationType="slide"
-          onRequestClose={closeCountryPicker}
-        >
-          <SafeAreaView style={styles.countryPickerSafeArea}>
-            <StatusBar barStyle="light-content" />
-            <View style={styles.countrySearchBarWrap}>
-              <View style={styles.countrySearchInputWrap}>
-                <Text style={styles.countrySearchIcon}>⌕</Text>
-                <TextInput
-                  value={countryKeyword}
-                  onChangeText={setCountryKeyword}
-                  placeholder="Nhập tên quốc gia"
-                  placeholderTextColor="#9ca3af"
-                  style={styles.countrySearchInput}
-                />
-              </View>
-              <Pressable onPress={closeCountryPicker}>
-                <Text style={styles.countryCancelText}>Hủy</Text>
-              </Pressable>
-            </View>
-
-            <ScrollView
-              style={styles.countryListScroll}
-              contentContainerStyle={styles.countryListContent}
-              showsVerticalScrollIndicator={false}
-            >
-              {filteredCountries.map((country) => (
-                <Pressable
-                  key={country}
-                  style={styles.countryItemRow}
-                  onPress={() => selectCountry(country)}
-                >
-                  <Text style={styles.countryItemText}>{country}</Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-          </SafeAreaView>
-        </Modal>
-
-        <Modal
           visible={seatFormVisible}
           animationType="slide"
           onRequestClose={closeSeatForm}
@@ -3870,169 +5395,234 @@ function AppContent() {
           <SafeAreaView style={styles.seatFormSafeArea}>
             <StatusBar barStyle="light-content" />
 
+            {/* ── Header ── */}
             <View style={styles.seatHeaderArea}>
               <View style={styles.seatHeaderRow}>
                 <Pressable onPress={closeSeatForm} style={styles.seatHeaderBackBtn}>
                   <Text style={styles.seatHeaderBackText}>←</Text>
                 </Pressable>
-                <Text style={styles.seatHeaderTitle}>Chọn ghế</Text>
-                <View style={styles.seatHeaderBackBtn} />
-              </View>
-
-              <View style={styles.seatPassengerCard}>
-                <Text style={styles.seatPassengerName}>{seatPassengerName}</Text>
-                <Text style={styles.seatPassengerSub}>Không có ưu tiên</Text>
-              </View>
-            </View>
-
-            <View style={styles.seatFlightInfoCard}>
-              {isRoundTripSelected ? (
-                <View style={styles.seatLegTabsRow}>
-                  <Pressable
-                    style={[
-                      styles.seatLegTab,
-                      activeSeatLeg === "depart" && styles.seatLegTabActive,
-                    ]}
-                    onPress={() => setActiveSeatLeg("depart")}
-                  >
-                    <Text
-                      style={[
-                        styles.seatLegTabText,
-                        activeSeatLeg === "depart" && styles.seatLegTabTextActive,
-                      ]}
-                    >
-                      Chuyến đi
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    style={[
-                      styles.seatLegTab,
-                      activeSeatLeg === "return" && styles.seatLegTabActive,
-                    ]}
-                    onPress={() => setActiveSeatLeg("return")}
-                  >
-                    <Text
-                      style={[
-                        styles.seatLegTabText,
-                        activeSeatLeg === "return" && styles.seatLegTabTextActive,
-                      ]}
-                    >
-                      Chuyến về
-                    </Text>
-                  </Pressable>
-                </View>
-              ) : null}
-
-              <View style={styles.seatFlightInfoTop}>
-                <Text style={styles.travelerAirlineLogoMark}>vietjet air.com</Text>
-                <View style={styles.seatFlightInfoTextWrap}>
-                  <Text style={styles.seatFlightRouteText}>
-                    {activeSeatRoute?.fromCode} → {activeSeatRoute?.toCode}
-                  </Text>
-                  <Text style={styles.seatFlightMetaText}>
-                    {selectedFareOption?.fareLabel || search.classType} · 2h 10m
+                <View style={{ alignItems: 'center' }}>
+                  <Text style={styles.seatHeaderTitle}>Chọn ghế</Text>
+                  <Text style={styles.seatHeaderSub}>
+                    {(() => {
+                      const n = (draftSeatSelection[activeSeatLeg] || []).length;
+                      return `Đã chọn ${n}/${selectablePassengerTotal} ghế`;
+                    })()}
                   </Text>
                 </View>
-                <Pressable onPress={() => setStatusMessage("Đang mở chi tiết chuyến bay.") }>
-                  <Text style={styles.seatDetailLink}>Xem chi tiết</Text>
+                <Pressable
+                  style={styles.seatHeaderBackBtn}
+                  onPress={() => setDraftSeatSelection((prev) => ({ ...prev, [activeSeatLeg]: [] }))}
+                >
+                  <Text style={[styles.seatHeaderBackText, { fontSize: 12, color: '#ef4444' }]}>Xóa</Text>
                 </Pressable>
               </View>
-              <View style={styles.seatFlightStatusRow}>
-                <Text style={styles.seatStatusUnavailable}>✖ Thông tin đổi lịch không khả dụng</Text>
-                <Text style={styles.seatStatusRefund}>● Được hoàn vé</Text>
+
+              {/* Round-trip tabs */}
+              {isRoundTripSelected ? (
+                <View style={styles.seatLegTabsRow}>
+                  {['depart', 'return'].map((leg) => (
+                    <Pressable
+                      key={leg}
+                      style={[styles.seatLegTab, activeSeatLeg === leg && styles.seatLegTabActive]}
+                      onPress={() => setActiveSeatLeg(leg)}
+                    >
+                      <Text style={[styles.seatLegTabText, activeSeatLeg === leg && styles.seatLegTabTextActive]}>
+                        {leg === 'depart' ? 'Chuyến đi' : 'Chuyến về'}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
+            </View>
+
+            {/* ── Legend ── */}
+            <View style={styles.seatLegendRow}>
+              <View style={styles.seatLegendItem}>
+                <View style={[styles.seatLegendDot, { backgroundColor: '#f3f4f6', borderWidth: 1, borderColor: '#9ca3af' }]} />
+                <Text style={styles.seatLegendText}>Phổ thông</Text>
+              </View>
+              <View style={styles.seatLegendItem}>
+                <View style={[styles.seatLegendDot, { backgroundColor: '#dbeafe', borderWidth: 1, borderColor: '#1d4ed8' }]} />
+                <Text style={styles.seatLegendText}>Thương gia</Text>
+              </View>
+              <View style={styles.seatLegendItem}>
+                <View style={[styles.seatLegendDot, { backgroundColor: '#fef9c3', borderWidth: 1, borderColor: '#b45309' }]} />
+                <Text style={styles.seatLegendText}>Hạng nhất</Text>
+              </View>
+              <View style={styles.seatLegendItem}>
+                <View style={[styles.seatLegendDot, { backgroundColor: '#22c55e' }]} />
+                <Text style={styles.seatLegendText}>Đang chọn</Text>
+              </View>
+              <View style={styles.seatLegendItem}>
+                <View style={[styles.seatLegendDot, { backgroundColor: '#d1d5db' }]} />
+                <Text style={styles.seatLegendText}>Đã đặt</Text>
               </View>
             </View>
 
+            {/* ── Seat map ── */}
             <ScrollView
               style={styles.seatMapScroll}
-              contentContainerStyle={styles.seatMapContent}
+              contentContainerStyle={{ paddingBottom: 120 }}
               showsVerticalScrollIndicator={false}
             >
-              <View style={styles.seatColumnHeaderRow}>
-                <View style={styles.seatHeaderLeftCols}>
-                  {seatColumnsLeft.map((col) => (
-                    <Text key={`col-left-${col}`} style={styles.seatColHeaderText}>{col}</Text>
-                  ))}
-                </View>
-                <View style={styles.seatHeaderRowNumberSpace} />
-                <View style={styles.seatHeaderRightCols}>
-                  {seatColumnsRight.map((col) => (
-                    <Text key={`col-right-${col}`} style={styles.seatColHeaderText}>{col}</Text>
-                  ))}
-                </View>
+              {/* Nose */}
+              <View style={styles.planeNoseCap}>
+                <View style={styles.planeNoseShape} />
               </View>
 
-              {seatRows.map((row) => (
-                <View key={`row-${row}`} style={styles.seatRowWrap}>
-                  <View style={styles.seatSideCols}>
-                    {seatColumnsLeft.map((col) => {
-                      const seatCode = `${row}${col}`;
-                      const disabled = unavailableSeatSet.has(seatCode);
-                      const active = draftSeatSelection[activeSeatLeg] === seatCode;
-                      return (
-                        <Pressable
-                          key={seatCode}
-                          style={[
-                            styles.seatCell,
-                            disabled && styles.seatCellDisabled,
-                            active && styles.seatCellSelected,
-                          ]}
-                          onPress={() => selectSeat(seatCode)}
-                        >
-                          <Text
-                            style={[
-                              styles.seatCellText,
-                              disabled && styles.seatCellTextDisabled,
-                            ]}
-                          >
-                            {disabled ? "✕" : active ? "✓" : ""}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
+              {SEAT_CABINS.map((cabin) => {
+                const legSeats = draftSeatSelection[activeSeatLeg] || [];
+                return (
+                  <View key={cabin.id} style={styles.cabinSection}>
+                    {/* Cabin label bar */}
+                    <View style={[styles.cabinLabelBar, { backgroundColor: cabin.accent }]}>
+                      <Text style={styles.cabinLabelText}>{cabin.name}</Text>
+                      <View style={styles.cabinFeeChip}>
+                        <Text style={styles.cabinFeeChipText}>{cabin.shortFee}</Text>
+                      </View>
+                    </View>
 
-                  <Text style={styles.seatRowNumberText}>{row}</Text>
+                    {/* Column letters */}
+                    <View style={styles.seatColHeaderWrap}>
+                      {cabin.leftCols.map((c) => (
+                        <View key={c} style={styles.seatColHeader}>
+                          <Text style={styles.seatColHeaderTxt}>{c}</Text>
+                        </View>
+                      ))}
+                      <View style={styles.seatAisleHeader} />
+                      {cabin.rightCols.map((c) => (
+                        <View key={c} style={styles.seatColHeader}>
+                          <Text style={styles.seatColHeaderTxt}>{c}</Text>
+                        </View>
+                      ))}
+                    </View>
 
-                  <View style={styles.seatSideCols}>
-                    {seatColumnsRight.map((col) => {
-                      const seatCode = `${row}${col}`;
-                      const disabled = unavailableSeatSet.has(seatCode);
-                      const active = draftSeatSelection[activeSeatLeg] === seatCode;
-                      return (
-                        <Pressable
-                          key={seatCode}
-                          style={[
-                            styles.seatCell,
-                            disabled && styles.seatCellDisabled,
-                            active && styles.seatCellSelected,
-                          ]}
-                          onPress={() => selectSeat(seatCode)}
-                        >
-                          <Text
-                            style={[
-                              styles.seatCellText,
-                              disabled && styles.seatCellTextDisabled,
-                            ]}
-                          >
-                            {disabled ? "✕" : active ? "✓" : ""}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
+                    {/* Rows */}
+                    {cabin.rows.map((row) => (
+                      <View key={row} style={styles.planeRow}>
+                        {/* Left block */}
+                        <View style={styles.seatGroup}>
+                          {cabin.leftCols.map((col) => {
+                            const code = `${row}${col}`;
+                            const disabled = unavailableSeatSet.has(code);
+                            const pIdx = legSeats.indexOf(code); // -1 if not selected
+                            const selected = pIdx !== -1;
+                            return (
+                              <Pressable
+                                key={code}
+                                onPress={() => selectSeat(code, cabin)}
+                                disabled={disabled}
+                                style={[
+                                  styles.seatBtn,
+                                  { borderColor: cabin.accent },
+                                  disabled  && styles.seatBtnDisabled,
+                                  selected  && { backgroundColor: '#22c55e', borderColor: '#16a34a' },
+                                  !disabled && !selected && { backgroundColor: cabin.bg },
+                                ]}
+                              >
+                                <Text style={[
+                                  styles.seatBtnTxt,
+                                  selected  && { color: '#fff', fontWeight: '800', fontSize: 11 },
+                                  disabled  && styles.seatBtnTxtDisabled,
+                                ]}>
+                                  {disabled ? '×' : selected ? String(pIdx + 1) : col}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+
+                        {/* Row number */}
+                        <View style={styles.seatRowNumWrap}>
+                          <Text style={styles.seatRowNum}>{row}</Text>
+                        </View>
+
+                        {/* Right block */}
+                        <View style={styles.seatGroup}>
+                          {cabin.rightCols.map((col) => {
+                            const code = `${row}${col}`;
+                            const disabled = unavailableSeatSet.has(code);
+                            const pIdx = legSeats.indexOf(code);
+                            const selected = pIdx !== -1;
+                            return (
+                              <Pressable
+                                key={code}
+                                onPress={() => selectSeat(code, cabin)}
+                                disabled={disabled}
+                                style={[
+                                  styles.seatBtn,
+                                  { borderColor: cabin.accent },
+                                  disabled  && styles.seatBtnDisabled,
+                                  selected  && { backgroundColor: '#22c55e', borderColor: '#16a34a' },
+                                  !disabled && !selected && { backgroundColor: cabin.bg },
+                                ]}
+                              >
+                                <Text style={[
+                                  styles.seatBtnTxt,
+                                  selected  && { color: '#fff', fontWeight: '800', fontSize: 11 },
+                                  disabled  && styles.seatBtnTxtDisabled,
+                                ]}>
+                                  {disabled ? '×' : selected ? String(pIdx + 1) : col}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    ))}
                   </View>
-                </View>
-              ))}
+                );
+              })}
+
+              {/* Tail */}
+              <View style={styles.planeTailCap} />
+
+              {/* Economy note */}
+              <View style={{ alignItems: 'center', paddingVertical: 12, paddingHorizontal: 16 }}>
+                <Text style={{ fontSize: 12, color: '#6b7280', textAlign: 'center' }}>
+                  Không chọn ghế = Phổ thông (miễn phí, tự động gán khi check-in)
+                </Text>
+              </View>
             </ScrollView>
 
+            {/* ── Bottom bar ── */}
             <View style={styles.seatBottomBar}>
-              <View>
-                <Text style={styles.seatBottomLabel}>Tổng</Text>
-                <Text style={styles.seatBottomPrice}>{selectedSeatFee.toLocaleString("vi-VN")} VND</Text>
+              <View style={{ flex: 1 }}>
+                {(() => {
+                  const legSeats = draftSeatSelection[activeSeatLeg] || [];
+                  const liveFee = legSeats.reduce((s, c) => s + getSeatFee(c), 0);
+                  return (
+                    <>
+                      <Text style={styles.seatBottomLabel} numberOfLines={1}>
+                        {legSeats.length > 0
+                          ? legSeats.map((s, i) => `${i + 1}.${s}`).join('  ')
+                          : `Chọn ${selectablePassengerTotal} ghế hoặc bỏ qua (Phổ thông)`}
+                      </Text>
+                      <Text style={styles.seatBottomPrice}>
+                        {legSeats.length === 0
+                          ? 'Phổ thông · Miễn phí (tự động)'
+                          : legSeats.length < selectablePassengerTotal
+                            ? `Cần thêm ${selectablePassengerTotal - legSeats.length} ghế nữa`
+                            : `${legSeats.length} ghế · ${liveFee > 0 ? `+${liveFee.toLocaleString('vi-VN')} VND` : 'Miễn phí'}`}
+                      </Text>
+                    </>
+                  );
+                })()}
               </View>
-              <Pressable style={styles.seatSaveBtn} onPress={saveSeatSelection}>
-                <Text style={styles.seatSaveBtnText}>Lưu</Text>
-              </Pressable>
+              {(() => {
+                const n = (draftSeatSelection[activeSeatLeg] || []).length;
+                const canSave = n === 0 || n === selectablePassengerTotal;
+                return (
+                  <Pressable
+                    style={[styles.seatSaveBtn, !canSave && { backgroundColor: '#9ca3af' }]}
+                    onPress={saveSeatSelection}
+                    disabled={!canSave}
+                  >
+                    <Text style={styles.seatSaveBtnText}>Xác nhận</Text>
+                  </Pressable>
+                );
+              })()}
             </View>
           </SafeAreaView>
         </Modal>
@@ -4149,101 +5739,6 @@ function AppContent() {
                   <Text style={styles.sheetConfirmText}>Chọn</Text>
                 </Pressable>
               </View>
-            </View>
-          </View>
-        </Modal>
-
-        <Modal
-          transparent
-          visible={filterModalVisible}
-          animationType="slide"
-          onRequestClose={closeFilterModal}
-        >
-          <View style={styles.filterOverlay}>
-            <View style={styles.filterSheet}>
-              <View style={styles.filterHeaderRow}>
-                <Pressable onPress={closeFilterModal} style={styles.filterHeaderBtn}>
-                  <Text style={styles.filterCloseText}>✕</Text>
-                </Pressable>
-                <Text style={styles.filterTitle}>Bộ lọc</Text>
-                <Pressable onPress={resetDraftFilters} style={styles.filterHeaderBtn}>
-                  <Text style={styles.filterResetText}>Đặt Lại</Text>
-                </Pressable>
-              </View>
-
-              <Text style={styles.filterSummaryText}>
-                Xem {filteredResults.length} chuyến bay có giá từ {filteredResults.length
-                  ? Math.min(...filteredResults.map((item) => item.price)).toLocaleString("vi-VN")
-                  : "--"} VND
-              </Text>
-
-              <Text style={styles.filterSectionLabel}>Số điểm dừng</Text>
-              <View style={styles.stopFilterRow}>
-                {[
-                  { key: "0", label: "Bay thẳng" },
-                  { key: "1", label: "1 điểm dừng" },
-                  { key: "2", label: "2+ điểm dừng" },
-                ].map((item) => (
-                  <Pressable
-                    key={item.key}
-                    style={[
-                      styles.stopFilterChip,
-                      draftStopFilter === item.key && styles.stopFilterChipActive,
-                    ]}
-                    onPress={() => setDraftStopFilter(item.key)}
-                  >
-                    <Text
-                      style={[
-                        styles.stopFilterChipText,
-                        draftStopFilter === item.key && styles.stopFilterChipTextActive,
-                      ]}
-                    >
-                      {item.label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-
-              <View style={styles.filterAirlineHeader}>
-                <Text style={styles.filterSectionLabel}>Hãng hàng không</Text>
-                <Pressable onPress={() => setDraftSelectedAirlines([])}>
-                  <Text style={styles.filterSelectAll}>Chọn Tất Cả</Text>
-                </Pressable>
-              </View>
-
-              <ScrollView
-                style={styles.filterAirlineList}
-                contentContainerStyle={styles.filterAirlineListContent}
-                showsVerticalScrollIndicator={false}
-              >
-                {airlinePriceOptions.map((item) => {
-                  const checked = draftSelectedAirlines.includes(item.airline);
-                  return (
-                    <Pressable
-                      key={item.airline}
-                      style={styles.filterAirlineItem}
-                      onPress={() => toggleDraftAirline(item.airline)}
-                    >
-                      <View
-                        style={[
-                          styles.filterCheckBox,
-                          checked && styles.filterCheckBoxActive,
-                        ]}
-                      >
-                        <Text style={styles.filterCheckMark}>{checked ? "✓" : ""}</Text>
-                      </View>
-                      <Text style={styles.filterAirlineName}>{item.airline}</Text>
-                      <Text style={styles.filterAirlinePrice}>
-                        Từ {item.minPrice.toLocaleString("vi-VN")} VND
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </ScrollView>
-
-              <Pressable style={styles.filterSaveButton} onPress={applyFilters}>
-                <Text style={styles.filterSaveButtonText}>Lưu</Text>
-              </Pressable>
             </View>
           </View>
         </Modal>
@@ -4526,13 +6021,13 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   screen: {
-    paddingBottom: 28,
+    paddingBottom: IS_SMALL_PHONE ? 24 : 28,
     backgroundColor: "#e9eef6",
   },
   heroSection: {
     backgroundColor: "#2596ef",
     paddingTop: 18,
-    paddingHorizontal: 18,
+    paddingHorizontal: PAGE_HORIZONTAL_PADDING,
     paddingBottom: 150,
     overflow: "hidden",
     position: "relative",
@@ -4541,8 +6036,8 @@ const styles = StyleSheet.create({
     position: "absolute",
     top: -40,
     right: -50,
-    width: 180,
-    height: 180,
+    width: HERO_DECOR_TOP_SIZE,
+    height: HERO_DECOR_TOP_SIZE,
     borderRadius: 999,
     backgroundColor: "rgba(255,255,255,0.09)",
   },
@@ -4550,8 +6045,8 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: -30,
     bottom: 46,
-    width: 140,
-    height: 140,
+    width: HERO_DECOR_BOTTOM_SIZE,
+    height: HERO_DECOR_BOTTOM_SIZE,
     borderRadius: 999,
     backgroundColor: "rgba(255,255,255,0.06)",
   },
@@ -4583,13 +6078,13 @@ const styles = StyleSheet.create({
   utilityLoggedRow: {
     flexDirection: "row",
     alignItems: "center",
-    maxWidth: 160,
+    maxWidth: Math.max(122, Math.min(160, SCREEN_WIDTH * 0.42)),
   },
   utilityLoggedText: {
     color: "#1f8ee6",
-    fontSize: 12,
+    fontSize: IS_SMALL_PHONE ? 11 : 12,
     fontWeight: "800",
-    maxWidth: 136,
+    maxWidth: IS_SMALL_PHONE ? 112 : 136,
   },
   utilityAuthDivider: {
     color: "#1f8ee6",
@@ -4656,7 +6151,7 @@ const styles = StyleSheet.create({
   },
   languagePickerCard: {
     width: "100%",
-    maxWidth: 360,
+    maxWidth: OVERLAY_CARD_MAX_WIDTH,
     backgroundColor: "#ffffff",
     borderRadius: 14,
     paddingVertical: 10,
@@ -4709,7 +6204,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   menuDrawerPanel: {
-    width: "84%",
+    width: MENU_DRAWER_WIDTH,
     backgroundColor: "#0557b5",
   },
   menuDrawerAuthRow: {
@@ -4737,7 +6232,7 @@ const styles = StyleSheet.create({
   },
   menuDrawerAuthText: {
     color: "#ffffff",
-    fontSize: 18,
+    fontSize: IS_SMALL_PHONE ? 16 : 18,
     fontWeight: "900",
     flex: 1,
   },
@@ -4765,19 +6260,19 @@ const styles = StyleSheet.create({
   menuDrawerItemIcon: {
     width: 30,
     color: "#ffffff",
-    fontSize: 25,
+    fontSize: IS_SMALL_PHONE ? 22 : 25,
     textAlign: "center",
     fontWeight: "700",
     marginRight: 14,
   },
   menuDrawerItemLabel: {
     color: "#ffffff",
-    fontSize: 19,
+    fontSize: IS_SMALL_PHONE ? 17 : 19,
     fontWeight: "500",
   },
   menuDrawerItemArrow: {
     color: "#ffffff",
-    fontSize: 30,
+    fontSize: IS_SMALL_PHONE ? 26 : 30,
     fontWeight: "500",
     lineHeight: 32,
   },
@@ -4812,7 +6307,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#f4f4f8",
   },
   authHeader: {
-    height: 62,
+    minHeight: IS_SMALL_PHONE ? 58 : 62,
     backgroundColor: "#d90416",
     borderBottomWidth: 2,
     borderBottomColor: "#c90313",
@@ -4820,6 +6315,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 10,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 12 : 10) : 0,
   },
   authHeaderBtn: {
     width: 42,
@@ -4833,10 +6329,14 @@ const styles = StyleSheet.create({
     fontWeight: "900",
   },
   authHeaderTitle: {
+    flex: 1,
     color: "#ffffff",
-    fontSize: 20,
+    fontSize: IS_SMALL_PHONE ? 16 : 18,
     fontWeight: "900",
     letterSpacing: 0.2,
+    textAlign: "center",
+    paddingHorizontal: 8,
+    minWidth: 0,
   },
   authCloudArea: {
     flex: 1,
@@ -4845,8 +6345,8 @@ const styles = StyleSheet.create({
   },
   authCloudA: {
     position: "absolute",
-    width: 350,
-    height: 350,
+    width: "82%",
+    aspectRatio: 1,
     borderRadius: 220,
     backgroundColor: "rgba(238,212,255,0.58)",
     top: 40,
@@ -4854,8 +6354,8 @@ const styles = StyleSheet.create({
   },
   authCloudB: {
     position: "absolute",
-    width: 340,
-    height: 340,
+    width: "80%",
+    aspectRatio: 1,
     borderRadius: 210,
     backgroundColor: "rgba(226,241,255,0.52)",
     bottom: 80,
@@ -4863,8 +6363,8 @@ const styles = StyleSheet.create({
   },
   authCloudC: {
     position: "absolute",
-    width: 300,
-    height: 300,
+    width: "70%",
+    aspectRatio: 1,
     borderRadius: 180,
     backgroundColor: "rgba(244,227,255,0.72)",
     bottom: -90,
@@ -4987,6 +6487,409 @@ const styles = StyleSheet.create({
     fontSize: 14,
     textDecorationLine: "underline",
   },
+  chatFab: {
+    position: "absolute",
+    bottom: 80,
+    right: 20,
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: "#0f3460",
+    justifyContent: "center",
+    alignItems: "center",
+    shadowColor: "#000",
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    elevation: 8,
+    zIndex: 999,
+  },
+  chatFabIcon: {
+    fontSize: 26,
+  },
+  faceAuthBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1.5,
+    borderColor: "#0f3460",
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    marginTop: 12,
+    marginBottom: 4,
+    gap: 8,
+  },
+  faceAuthBtnIcon: { fontSize: 20, color: "#0f3460" },
+  faceAuthBtnText: { color: "#0f3460", fontSize: 14, fontWeight: "600" },
+  faceAuthBtnActive: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#0f3460",
+    borderRadius: 12,
+    paddingVertical: 13,
+    paddingHorizontal: 16,
+    marginTop: 12,
+    marginBottom: 4,
+    gap: 8,
+  },
+  faceAuthBtnActiveIcon: { fontSize: 20, color: "#fff" },
+  faceAuthBtnActiveText: { color: "#fff", fontSize: 14, fontWeight: "700" },
+  faceShortcutWrap: {
+    marginTop: 12,
+    marginBottom: 4,
+  },
+  faceIdMiniButton: {
+    width: 86,
+    height: 86,
+    borderRadius: 24,
+    borderWidth: 1.5,
+    borderColor: "#0f3460",
+    backgroundColor: "#f8fbff",
+    alignSelf: "center",
+    alignItems: "center",
+    justifyContent: "center",
+    shadowColor: "#000",
+    shadowOpacity: 0.08,
+    shadowRadius: 10,
+    elevation: 2,
+  },
+  faceIdMiniButtonPressed: {
+    backgroundColor: "#eef4fb",
+    transform: [{ scale: 0.97 }],
+  },
+  faceIdMiniButtonActive: {
+    paddingHorizontal: IS_SMALL_PHONE ? 12 : 16,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 10 : 8) : 10,
+    paddingBottom: IS_SMALL_PHONE ? 8 : 10,
+    width: 58,
+    height: 58,
+    minHeight: IS_SMALL_PHONE ? 64 : 72,
+    borderWidth: 1.5,
+    borderColor: "#0f3460",
+    backgroundColor: "#ffffff",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  faceIdMiniIconBoxActive: {
+    backgroundColor: "#f8fbff",
+  },
+  faceShortcutCard: {
+    alignSelf: "center",
+    width: 190,
+    borderWidth: 1,
+    borderColor: "#dbeafe",
+    backgroundColor: "#f8fbff",
+    borderRadius: 18,
+    paddingVertical: 16,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    minHeight: 128,
+    shadowColor: "#000",
+    shadowOpacity: 0.05,
+    shadowRadius: 10,
+    elevation: 2,
+  },
+  faceShortcutCardActive: {
+    borderColor: "#0f3460",
+    backgroundColor: "#0f3460",
+  },
+  faceShortcutIconBox: {
+    width: 58,
+    height: 58,
+    borderRadius: 16,
+    borderWidth: 1.5,
+    borderColor: "#0f3460",
+    backgroundColor: "#ffffff",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 10,
+  },
+  faceShortcutIconBoxActive: {
+    backgroundColor: "rgba(255,255,255,0.12)",
+    borderColor: "rgba(255,255,255,0.25)",
+  },
+  faceShortcutIcon: { fontSize: 24, color: "#0f3460", fontWeight: "900" },
+  faceShortcutIconActive: { color: "#fff" },
+  faceShortcutTitle: { fontSize: 15, color: "#0f3460", fontWeight: "900" },
+  faceShortcutTitleActive: { color: "#fff" },
+  faceShortcutSub: { fontSize: 12, color: "#64748b", marginTop: 4, textAlign: "center" },
+
+  faceGlyph: {
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    backgroundColor: "#ffffff",
+    borderWidth: 1.5,
+    borderColor: "#0f3460",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  faceGlyphActive: {
+    backgroundColor: "rgba(15,52,96,0.08)",
+  },
+  faceGlyphCompact: {
+    width: 48,
+    height: 48,
+    borderRadius: 14,
+  },
+  faceGlyphFrame: {
+    width: 32,
+    height: 36,
+    borderRadius: 12,
+    borderWidth: 2,
+    borderColor: "#0f3460",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  faceGlyphFrameActive: {
+    borderColor: "#0f3460",
+    backgroundColor: "rgba(15,52,96,0.04)",
+  },
+  faceGlyphEye: {
+    position: "absolute",
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: "#0f3460",
+    top: 11,
+  },
+  faceGlyphEyeLeft: { left: 8 },
+  faceGlyphEyeRight: { right: 8 },
+  faceGlyphEyeActive: { backgroundColor: "#0f3460" },
+  faceGlyphNose: {
+    position: "absolute",
+    top: 16,
+    width: 3,
+    height: 7,
+    borderRadius: 2,
+    backgroundColor: "#0f3460",
+  },
+  faceGlyphNoseActive: { backgroundColor: "#0f3460" },
+  faceGlyphMouth: {
+    position: "absolute",
+    bottom: 8,
+    width: 12,
+    height: 4,
+    borderBottomLeftRadius: 6,
+    borderBottomRightRadius: 6,
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+    borderWidth: 2,
+    borderColor: "#0f3460",
+    borderTopWidth: 0,
+  },
+  faceGlyphMouthActive: { borderColor: "#0f3460" },
+
+  // FaceID prompt modal
+  facePromptOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 28,
+  },
+  facePromptCard: {
+    backgroundColor: "#fff",
+    borderRadius: 24,
+    padding: 24,
+    width: "100%",
+    maxWidth: OVERLAY_CARD_MAX_WIDTH,
+    shadowColor: "#000",
+    shadowOpacity: 0.18,
+    shadowRadius: 20,
+    elevation: 10,
+  },
+  facePromptHero: { alignItems: "center" },
+  facePromptHeroIconWrap: {
+    width: 78,
+    height: 78,
+    borderRadius: 22,
+    backgroundColor: "#f8fbff",
+    borderWidth: 1,
+    borderColor: "#dbeafe",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 14,
+  },
+  facePromptTitle: { fontSize: 20, fontWeight: "900", color: "#111827", marginBottom: 10, textAlign: "center", lineHeight: 28 },
+  facePromptMsg: { fontSize: 14, color: "#516174", textAlign: "center", lineHeight: 22, marginBottom: 18 },
+  facePromptBenefitRow: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 8, marginBottom: 18 },
+  facePromptBenefitPill: { backgroundColor: "#f1f5f9", borderRadius: 999, paddingHorizontal: 12, paddingVertical: 7 },
+  facePromptBenefitText: { fontSize: 12, fontWeight: "700", color: "#0f172a" },
+  facePromptBtnPrimary: {
+    backgroundColor: "#0f3460",
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 40,
+    marginBottom: 10,
+    width: "100%",
+    alignItems: "center",
+  },
+  facePromptBtnPrimaryText: { color: "#fff", fontSize: 15, fontWeight: "700" },
+  facePromptBtnSecondary: { paddingVertical: 10 },
+  facePromptBtnSecondaryText: { color: "#9ca3af", fontSize: 13 },
+
+  // Settings
+  settingsPage: { flex: 1, backgroundColor: "#f3f4f6" },
+  settingsHeader: {
+    backgroundColor: "#0f3460",
+    flexDirection: "row",
+    alignItems: "center",
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 16 : 14) : 14,
+    paddingBottom: IS_SMALL_PHONE ? 12 : 16,
+    paddingHorizontal: 16,
+  },
+  settingsHeaderBack: { width: 40, alignItems: "center" },
+  settingsHeaderBackText: { color: "#fff", fontSize: 22, fontWeight: "700" },
+  settingsHeaderTitle: { flex: 1, color: "#fff", fontSize: IS_SMALL_PHONE ? 16 : 18, fontWeight: "700", textAlign: "center" },
+  settingsScroll: { flex: 1 },
+  settingsContent: { padding: 16, paddingBottom: 40 },
+  settingsSectionLabel: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#6b7280",
+    textTransform: "uppercase",
+    letterSpacing: 0.8,
+    marginTop: 20,
+    marginBottom: 8,
+    marginLeft: 4,
+  },
+  settingsCard: {
+    backgroundColor: "#fff",
+    borderRadius: 16,
+    overflow: "hidden",
+    shadowColor: "#000",
+    shadowOpacity: 0.05,
+    shadowRadius: 6,
+    elevation: 2,
+  },
+  settingsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: 16,
+  },
+  settingsRowLeft: { flexDirection: "row", alignItems: "center", gap: 12, flex: 1 },
+  settingsRowIconWrap: {
+    width: 56,
+    height: 56,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#f8fbff",
+    borderWidth: 1,
+    borderColor: "#dbeafe",
+  },
+  settingsRowTitle: { fontSize: 15, fontWeight: "600", color: "#111827" },
+  settingsRowSub: { fontSize: 12, color: "#9ca3af", marginTop: 2 },
+  settingsRowArrow: { fontSize: 20, color: "#d1d5db" },
+  settingsToggle: {
+    width: 50,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: "#d1d5db",
+    padding: 3,
+  },
+  settingsToggleOn: { backgroundColor: "#16a34a" },
+  settingsToggleThumb: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    backgroundColor: "#fff",
+  },
+  settingsToggleThumbOn: { marginLeft: 22 },
+  settingsDestructiveRow: {
+    borderTopWidth: 1,
+    borderTopColor: "#f3f4f6",
+    padding: 14,
+    alignItems: "center",
+  },
+  settingsDestructiveText: { color: "#dc2626", fontSize: 14, fontWeight: "600" },
+  pricePredictBtn: {
+    marginHorizontal: 12,
+    marginTop: -4,
+    marginBottom: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    backgroundColor: "#eff6ff",
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#bfdbfe",
+    alignItems: "center",
+  },
+  pricePredictBtnText: {
+    color: "#1d4ed8",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  paySuccessOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.55)",
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 28,
+  },
+  paySuccessCard: {
+    backgroundColor: "#fff",
+    borderRadius: 24,
+    paddingVertical: 36,
+    paddingHorizontal: 28,
+    alignItems: "center",
+    width: "100%",
+    maxWidth: WIDE_OVERLAY_CARD_MAX_WIDTH,
+    shadowColor: "#000",
+    shadowOpacity: 0.18,
+    shadowRadius: 20,
+    elevation: 10,
+  },
+  paySuccessIconCircle: {
+    width: 80,
+    height: 80,
+    borderRadius: 40,
+    backgroundColor: "#16a34a",
+    justifyContent: "center",
+    alignItems: "center",
+    marginBottom: 20,
+  },
+  paySuccessIconText: {
+    fontSize: 42,
+    color: "#fff",
+    fontWeight: "800",
+    lineHeight: 48,
+  },
+  paySuccessTitle: {
+    fontSize: 22,
+    fontWeight: "800",
+    color: "#111827",
+    marginBottom: 10,
+    textAlign: "center",
+  },
+  paySuccessMessage: {
+    fontSize: 14,
+    color: "#6b7280",
+    textAlign: "center",
+    lineHeight: 20,
+    marginBottom: 20,
+  },
+  paySuccessCountdown: {
+    fontSize: 14,
+    color: "#16a34a",
+    fontWeight: "700",
+    marginBottom: 24,
+  },
+  paySuccessBtn: {
+    backgroundColor: "#1d4ed8",
+    borderRadius: 14,
+    paddingVertical: 14,
+    paddingHorizontal: 32,
+  },
+  paySuccessBtnText: {
+    color: "#fff",
+    fontSize: 15,
+    fontWeight: "700",
+  },
   authRequiredOverlay: {
     flex: 1,
     backgroundColor: "rgba(0,0,0,0.35)",
@@ -4999,7 +6902,7 @@ const styles = StyleSheet.create({
   },
   authRequiredCard: {
     width: "100%",
-    maxWidth: 380,
+    maxWidth: WIDE_OVERLAY_CARD_MAX_WIDTH,
     backgroundColor: "#ffffff",
     borderRadius: 14,
     paddingHorizontal: 18,
@@ -5022,9 +6925,10 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     gap: 10,
     marginTop: 16,
+    flexWrap: "wrap",
   },
   authRequiredBtn: {
-    minWidth: 112,
+    minWidth: IS_SMALL_PHONE ? 96 : 112,
     height: 42,
     borderRadius: 10,
     alignItems: "center",
@@ -5753,7 +7657,7 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   recentCard: {
-    width: 320,
+    width: Math.min(320, SCREEN_WIDTH - 36),
     backgroundColor: "#ffffff",
     borderRadius: 10,
     padding: 16,
@@ -5914,11 +7818,176 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "800",
   },
+  promoCard: {
+    marginTop: 14,
+    marginHorizontal: 18,
+    backgroundColor: "#ffffff",
+    borderRadius: 14,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: "#dbeafe",
+    boxShadow: "0px 6px 12px rgba(15,23,42,0.08)",
+    elevation: 4,
+  },
+  promoCardTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  promoCardHint: {
+    color: "#1d4ed8",
+    fontSize: 12,
+    fontWeight: "700",
+    marginTop: 4,
+  },
+  promoOfferList: {
+    marginTop: 12,
+    gap: 10,
+  },
+  promoOfferItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: "#f8fbff",
+    borderWidth: 1,
+    borderColor: "#dbeafe",
+  },
+  promoOfferTextWrap: {
+    flex: 1,
+    minWidth: 0,
+  },
+  promoOfferTitle: {
+    color: "#0f172a",
+    fontSize: 14,
+    fontWeight: "800",
+    marginTop: 2,
+  },
+  promoOfferNote: {
+    color: "#64748b",
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 2,
+  },
+  promoManualRow: {
+    marginTop: 12,
+    flexDirection: "row",
+    gap: 8,
+    alignItems: "center",
+  },
+  promoInput: {
+    flex: 1,
+    backgroundColor: "#f8fafc",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: "#e6eefc",
+    color: "#0f172a",
+  },
+  promoApplyBtn: {
+    backgroundColor: "#1f8ee6",
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+  },
+  promoApplyBtnSuccess: {
+    backgroundColor: "#16a34a",
+  },
+  promoApplyText: { color: "#fff", fontWeight: "800" },
+  promoApplyTextSuccess: { color: "#ffffff" },
+  promoSuggestionsRow: { flexDirection: "row", gap: 8, marginTop: 10, flexWrap: "wrap" },
+  promoChip: { backgroundColor: "#eef6ff", paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, marginRight: 8 },
+  promoChipText: { color: "#1d4ed8", fontWeight: "800" },
+  promoManageBtn: { backgroundColor: '#eef2ff', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10, alignSelf: 'center' },
+  promoManageBtnText: { color: '#1d4ed8', fontWeight: '800' },
+
+  promoWalletPage: { flex: 1, backgroundColor: '#f8fafc' },
+  promoWalletHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#e6eefc' },
+  promoWalletBack: { width: 44, alignItems: 'center' },
+  promoWalletBackText: { fontSize: 20, color: '#0f172a' },
+  promoWalletTitle: { fontSize: 18, fontWeight: '900', color: '#0f172a' },
+  promoWalletContent: { padding: 16, gap: 12 },
+  promoWalletEmpty: { color: '#64748b', textAlign: 'center', marginTop: 40 },
+  promoWalletRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#fff', padding: 12, borderRadius: 10, borderWidth: 1, borderColor: '#e6eefc' },
+  promoWalletCode: { fontWeight: '900', color: '#0f172a' },
+  promoWalletActions: { flexDirection: 'row', gap: 8 },
+  promoWalletUse: { backgroundColor: '#1f8ee6', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 },
+  promoWalletUseCollected: { backgroundColor: '#e5e7eb' },
+  promoWalletUseText: { color: '#fff', fontWeight: '800' },
+  promoWalletDelete: { backgroundColor: '#fee2e2', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8 },
+  promoWalletDeleteText: { color: '#dc2626', fontWeight: '800' },
+  promoCardTitle: {
+    color: "#475569",
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  promoCardCode: {
+    color: "#0f172a",
+    fontSize: 20,
+    fontWeight: "900",
+    marginTop: 4,
+    letterSpacing: 0.5,
+  },
+  promoActionButton: {
+    backgroundColor: "#1f8ee6",
+    borderRadius: 999,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+  },
+  promoActionButtonActive: {
+    backgroundColor: "#dbeafe",
+  },
+  promoActionText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "800",
+  },
+  promoActionTextActive: {
+    color: "#1d4ed8",
+  },
+  promoCardNote: {
+    color: "#64748b",
+    fontSize: 12,
+    lineHeight: 18,
+    marginTop: 10,
+  },
+  promoAmountRow: {
+    marginTop: 12,
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "#e2e8f0",
+  },
+  promoAmountLabel: {
+    color: "#334155",
+    fontSize: 15,
+    fontWeight: "700",
+  },
+  promoAmountValue: {
+    color: "#0f172a",
+    fontSize: 18,
+    fontWeight: "900",
+  },
+  promoAppliedText: {
+    marginTop: 10,
+    color: "#1d4ed8",
+    fontSize: 12,
+    fontWeight: "700",
+  },
   receiveButton: {
     backgroundColor: "#1f8ee6",
     borderRadius: 999,
     paddingHorizontal: 20,
     paddingVertical: 10,
+  },
+  receiveButtonCollected: {
+    backgroundColor: "#e5e7eb",
   },
   receiveButtonText: {
     color: "#ffffff",
@@ -5945,11 +8014,12 @@ const styles = StyleSheet.create({
     paddingRight: 74,
   },
   resultDateItem: {
-    width: 170,
+    width: IS_SMALL_PHONE ? 98 : 110,
     borderRadius: 12,
     backgroundColor: "rgba(255,255,255,0.16)",
-    paddingVertical: 10,
-    paddingHorizontal: 12,
+    paddingTop: 10,
+    paddingBottom: 8,
+    paddingHorizontal: 10,
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.1)",
   },
@@ -5971,8 +8041,21 @@ const styles = StyleSheet.create({
   resultDatePrice: {
     marginTop: 6,
     color: "#d9f99d",
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "900",
+  },
+  resultDateBarTrack: {
+    width: "100%",
+    height: 4,
+    backgroundColor: "rgba(255,255,255,0.25)",
+    borderRadius: 2,
+    marginTop: 6,
+    overflow: "hidden",
+  },
+  resultDateBarFill: {
+    height: 4,
+    borderRadius: 2,
+    opacity: 0.9,
   },
   resultCalendarButton: {
     position: "absolute",
@@ -6033,11 +8116,14 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    flex: 1,
+    minWidth: 0,
   },
   resultSortText: {
     color: "#111827",
     fontSize: 15,
     fontWeight: "800",
+    flexShrink: 1,
   },
   resultSortArrow: {
     color: "#111827",
@@ -6072,7 +8158,7 @@ const styles = StyleSheet.create({
     color: "#1f8ee6",
   },
   flightCard: {
-    marginHorizontal: 18,
+    marginHorizontal: IS_SMALL_PHONE ? 14 : 18,
     marginTop: 12,
     borderRadius: 14,
     borderWidth: 1,
@@ -6086,22 +8172,25 @@ const styles = StyleSheet.create({
   },
   flightCardBanner: {
     backgroundColor: "#ef4444",
-    paddingVertical: 9,
+    paddingVertical: 8,
     paddingHorizontal: 12,
   },
   flightCardBannerText: {
     color: "#ffffff",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     fontWeight: "900",
+    flexShrink: 1,
   },
   flightCardBody: {
-    paddingHorizontal: 12,
+    paddingHorizontal: IS_SMALL_PHONE ? 10 : 12,
     paddingVertical: 10,
   },
   flightTopRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "flex-start",
+    flexWrap: "wrap",
+    gap: 8,
   },
   flightTimelineWrap: {
     flexDirection: "row",
@@ -6112,7 +8201,7 @@ const styles = StyleSheet.create({
   },
   flightTimeText: {
     color: "#111827",
-    fontSize: 15,
+    fontSize: IS_SMALL_PHONE ? 14 : 15,
     fontWeight: "900",
     lineHeight: 18,
   },
@@ -6125,7 +8214,7 @@ const styles = StyleSheet.create({
   flightDurationWrap: {
     alignItems: "center",
     marginTop: 4,
-    minWidth: 84,
+    minWidth: IS_SMALL_PHONE ? 76 : 84,
   },
   flightDurationText: {
     color: "#6b7280",
@@ -6146,37 +8235,46 @@ const styles = StyleSheet.create({
   },
   flightPriceWrap: {
     alignItems: "flex-end",
-    marginLeft: 8,
-    minWidth: 96,
+    marginLeft: 4,
+    marginTop: IS_SMALL_PHONE ? 2 : 0,
+    minWidth: IS_SMALL_PHONE ? 92 : 122,
+    maxWidth: IS_SMALL_PHONE ? 128 : 156,
+    flexShrink: 0,
+    flexBasis: IS_SMALL_PHONE ? 104 : 132,
   },
   flightPriceValue: {
     color: "#f97316",
-    fontSize: 15,
+    fontSize: IS_SMALL_PHONE ? 12 : 14,
     fontWeight: "900",
-    lineHeight: 18,
+    lineHeight: IS_SMALL_PHONE ? 15 : 17,
     textAlign: "right",
+    width: "100%",
   },
   flightPriceUnit: {
     color: "#6b7280",
-    fontSize: 11,
+    fontSize: IS_SMALL_PHONE ? 9 : 11,
     fontWeight: "700",
+    textAlign: "right",
   },
   flightAirlineText: {
     color: "#111827",
-    fontSize: 12,
+    fontSize: IS_SMALL_PHONE ? 11 : 12,
     fontWeight: "800",
     marginTop: 12,
   },
   flightMetaText: {
     color: "#6b7280",
-    fontSize: 12,
+    fontSize: IS_SMALL_PHONE ? 11 : 12,
     fontWeight: "700",
     marginTop: 6,
+    lineHeight: IS_SMALL_PHONE ? 16 : 17,
   },
   flightTagRow: {
     marginTop: 12,
     flexDirection: "row",
     gap: 8,
+    flexWrap: "wrap",
+    alignItems: "flex-start",
   },
   flightTagRed: {
     color: "#dc2626",
@@ -6185,8 +8283,9 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    fontSize: 13,
+    fontSize: IS_SMALL_PHONE ? 11 : 13,
     fontWeight: "800",
+    maxWidth: "100%",
   },
   flightTagBlue: {
     color: "#0284c7",
@@ -6195,9 +8294,10 @@ const styles = StyleSheet.create({
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    fontSize: 13,
+    fontSize: IS_SMALL_PHONE ? 11 : 13,
     fontWeight: "800",
     flexShrink: 1,
+    maxWidth: "100%",
   },
   filterOverlay: {
     flex: 1,
@@ -6408,10 +8508,14 @@ const styles = StyleSheet.create({
   },
   flightListHeader: {
     backgroundColor: "#1ea4f2",
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingHorizontal: IS_SMALL_PHONE ? 12 : 16,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 10 : 8) : 10,
+    paddingBottom: IS_SMALL_PHONE ? 8 : 10,
+    paddingRight: IS_SMALL_PHONE ? 10 : 16,
     flexDirection: "row",
     alignItems: "center",
+    minHeight: IS_SMALL_PHONE ? 64 : 72,
+    gap: 8,
   },
   flightListBackButton: {
     width: 36,
@@ -6428,19 +8532,26 @@ const styles = StyleSheet.create({
     lineHeight: 24,
   },
   flightListHeaderTextWrap: {
-    marginLeft: 10,
+    marginLeft: 8,
+    marginRight: 6,
     flex: 1,
+    minWidth: 0,
+    flexShrink: 1,
   },
   flightListRouteText: {
     color: "#ffffff",
-    fontSize: 18,
+    fontSize: IS_SMALL_PHONE ? 13 : 15,
     fontWeight: "900",
+    lineHeight: IS_SMALL_PHONE ? 16 : 18,
+    flexShrink: 1,
   },
   flightListMetaText: {
     color: "rgba(255,255,255,0.95)",
-    fontSize: 13,
+    fontSize: IS_SMALL_PHONE ? 10 : 12,
     fontWeight: "600",
     marginTop: 2,
+    lineHeight: IS_SMALL_PHONE ? 13 : 15,
+    flexShrink: 1,
   },
   flightListPageScroll: {
     flex: 1,
@@ -6453,13 +8564,15 @@ const styles = StyleSheet.create({
     backgroundColor: "#eef6ff",
   },
   farePageHeader: {
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingHorizontal: IS_SMALL_PHONE ? 12 : 16,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 10 : 8) : 10,
+    paddingBottom: IS_SMALL_PHONE ? 8 : 10,
     backgroundColor: "#ffffff",
     flexDirection: "row",
     alignItems: "center",
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
+    minHeight: IS_SMALL_PHONE ? 64 : 72,
   },
   farePageBackButton: {
     width: 36,
@@ -6476,19 +8589,24 @@ const styles = StyleSheet.create({
     lineHeight: 24,
   },
   farePageHeaderTextWrap: {
-    marginLeft: 10,
+    marginLeft: 8,
+    marginRight: 6,
     flex: 1,
+    minWidth: 0,
   },
   farePageRouteText: {
     color: "#111827",
-    fontSize: 20,
+    fontSize: IS_SMALL_PHONE ? 13 : 15,
     fontWeight: "900",
+    minWidth: 0,
+    lineHeight: IS_SMALL_PHONE ? 16 : 18,
   },
   farePageMetaText: {
     color: "#6b7280",
-    fontSize: 13,
+    fontSize: IS_SMALL_PHONE ? 10 : 12,
     fontWeight: "600",
     marginTop: 2,
+    lineHeight: IS_SMALL_PHONE ? 13 : 15,
   },
   farePageScroll: {
     flex: 1,
@@ -6597,11 +8715,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+    minWidth: 0,
   },
   journeyTimelineCityRowBottom: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
+    minWidth: 0,
   },
   journeyTimelineAirlineRowMiddle: {
     marginTop: 6,
@@ -6610,16 +8730,19 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 6,
     flexWrap: "wrap",
+    minWidth: 0,
   },
   journeyTimelineCityName: {
     color: "#111827",
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: "900",
+    flexShrink: 1,
   },
   journeyTimelineCityNameDestination: {
     color: "#111827",
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: "900",
+    flexShrink: 1,
   },
   journeyTimelineCityCode: {
     color: "#6b7280",
@@ -6634,6 +8757,8 @@ const styles = StyleSheet.create({
     color: "#111827",
     fontSize: 11,
     fontWeight: "900",
+    flexShrink: 1,
+    maxWidth: "78%",
   },
   journeyAirlineDivider: {
     color: "#d1d5db",
@@ -6644,11 +8769,13 @@ const styles = StyleSheet.create({
     color: "#6b7280",
     fontSize: 10,
     fontWeight: "700",
+    flexShrink: 1,
   },
   journeyAirlineCode: {
     color: "#6b7280",
     fontSize: 10,
     fontWeight: "800",
+    flexShrink: 1,
   },
   journeySegmentMeta: {
     marginTop: 6,
@@ -6661,6 +8788,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     gap: 6,
     alignItems: "center",
+    flexWrap: "wrap",
   },
   journeyTagRed: {
     color: "#dc2626",
@@ -6671,6 +8799,7 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     fontSize: 10,
     fontWeight: "800",
+    maxWidth: "100%",
   },
   journeyTagBlue: {
     color: "#0284c7",
@@ -6681,7 +8810,9 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     fontSize: 10,
     fontWeight: "800",
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 1,
+    maxWidth: "100%",
   },
   journeyTagMore: {
     color: "#111827",
@@ -6784,7 +8915,7 @@ const styles = StyleSheet.create({
   },
   farePageFooterPrice: {
     color: "#f97316",
-    fontSize: 24,
+    fontSize: IS_SMALL_PHONE ? 20 : 24,
     fontWeight: "900",
     marginBottom: 8,
   },
@@ -6797,7 +8928,7 @@ const styles = StyleSheet.create({
   },
   fareContinueButtonText: {
     color: "#ffffff",
-    fontSize: 20,
+    fontSize: IS_SMALL_PHONE ? 17 : 20,
     fontWeight: "800",
   },
   travelerPageSafeArea: {
@@ -6815,6 +8946,8 @@ const styles = StyleSheet.create({
   travelerHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
+    gap: 6,
+    flexWrap: "wrap",
   },
   travelerBackBtn: {
     width: 36,
@@ -6830,33 +8963,39 @@ const styles = StyleSheet.create({
   travelerHeaderTitle: {
     flex: 1,
     color: "#ffffff",
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: "800",
     textAlign: "center",
+    minWidth: 0,
   },
   travelerStepText: {
     color: "rgba(255,255,255,0.92)",
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: "700",
-    minWidth: 62,
+    minWidth: 54,
     textAlign: "right",
   },
   travelerHeaderSub: {
     marginTop: 10,
     color: "rgba(255,255,255,0.95)",
-    fontSize: 15,
+    fontSize: IS_SMALL_PHONE ? 15 : 16,
     fontWeight: "600",
+    minWidth: 0,
+    flexShrink: 1,
   },
   travelerPageScroll: {
     flex: 1,
+    fontSize: IS_SMALL_PHONE ? 11 : 12,
   },
   travelerPageContent: {
+    flexShrink: 0,
     padding: 12,
     paddingBottom: 24,
   },
   travelerFlightCard: {
-    backgroundColor: "#ffffff",
+    fontSize: IS_SMALL_PHONE ? 11 : 12,
     borderRadius: 16,
+    flexShrink: 1,
     borderWidth: 1,
     borderColor: "#d1d5db",
     padding: 12,
@@ -6868,6 +9007,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
+    minWidth: 0,
   },
   travelerFromToLabel: {
     color: "#6b7280",
@@ -6910,18 +9050,22 @@ const styles = StyleSheet.create({
     color: "#374151",
     fontSize: 11,
     fontWeight: "800",
+    flexShrink: 1,
+    minWidth: 0,
   },
   travelerRouteCodeText: {
     color: "#111827",
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: "900",
     lineHeight: 26,
+    flexShrink: 1,
   },
   travelerTimeMetaText: {
     marginTop: 4,
     color: "#374151",
     fontSize: 12,
     fontWeight: "700",
+    lineHeight: 18,
   },
   travelerMetaDivider: {
     color: "#d1d5db",
@@ -6932,6 +9076,7 @@ const styles = StyleSheet.create({
     color: "#6b7280",
     fontSize: 11,
     fontWeight: "700",
+    flexShrink: 1,
   },
   travelerFlightBottomRow: {
     marginTop: 10,
@@ -7024,14 +9169,24 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
   },
+  travelerPassengerItemFilled: {
+    borderColor: "#86efac",
+    backgroundColor: "#f0fdf4",
+  },
   travelerPassengerCheckBox: {
     width: 36,
     height: 36,
-    borderRadius: 8,
-    borderWidth: 3,
-    borderColor: "#1f9cf0",
-    backgroundColor: "#d8f0ff",
+    borderRadius: 18,
+    borderWidth: 2,
+    borderColor: "#d1d5db",
+    backgroundColor: "#f3f4f6",
     marginRight: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  travelerPassengerCheckBoxFilled: {
+    borderColor: "#22c55e",
+    backgroundColor: "#22c55e",
   },
   travelerPassengerIcon: {
     color: "#1f8ee6",
@@ -7090,6 +9245,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#d1d5db",
     overflow: "hidden",
+    position: 'relative',
+    zIndex: 50,
   },
   travelerContactTopRow: {
     backgroundColor: "#d8f0ff",
@@ -7121,10 +9278,40 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    zIndex: 60,
+    position: 'relative',
+    pointerEvents: 'auto',
   },
   travelerContactInputText: {
     color: "#6b7280",
-    fontSize: 18,
+    fontSize: 16,
+  },
+  travelerContactFilledRow: {
+    marginHorizontal: 12,
+    marginTop: 10,
+    marginBottom: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#f0f9ff",
+    borderRadius: 10,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: "#bae6fd",
+    zIndex: 60,
+    position: 'relative',
+    pointerEvents: 'auto',
+  },
+  travelerContactFilledName: {
+    color: "#0369a1",
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  travelerContactFilledMeta: {
+    color: "#0284c7",
+    fontSize: 13,
+    marginTop: 2,
+    flexShrink: 1,
   },
   travelerBaggageCard: {
     marginTop: 10,
@@ -7160,7 +9347,7 @@ const styles = StyleSheet.create({
   travelerBaggageRoundTripGrid: {
     marginTop: 12,
     marginHorizontal: 12,
-    flexDirection: "row",
+    flexDirection: IS_SMALL_PHONE ? "column" : "row",
     gap: 10,
   },
   travelerBaggageLegCard: {
@@ -7212,11 +9399,15 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 8,
   },
   travelerBaggageDetailLink: {
     color: "#1f8ee6",
     fontSize: 13,
     fontWeight: "800",
+    flex: 1,
+    textAlign: "right",
+    minWidth: 0,
   },
   travelerBaggageDivider: {
     height: 1,
@@ -7253,7 +9444,7 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   travelerBaggageOptionChip: {
-    width: 118,
+    width: IS_SMALL_PHONE ? 106 : 118,
     borderRadius: 999,
     borderWidth: 2,
     borderColor: "#d1d5db",
@@ -7328,17 +9519,18 @@ const styles = StyleSheet.create({
   },
   travelerSeatSelectedText: {
     color: "#0f172a",
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: "500",
+    flexShrink: 1,
   },
   travelerSeatPriceText: {
     color: "#6b7280",
-    fontSize: 15,
+    fontSize: IS_SMALL_PHONE ? 13 : 15,
     fontWeight: "500",
   },
   travelerSeatPriceValue: {
     color: "#f97316",
-    fontSize: 18,
+    fontSize: IS_SMALL_PHONE ? 16 : 18,
     fontWeight: "900",
   },
   travelerSeatPickBtn: {
@@ -7354,36 +9546,47 @@ const styles = StyleSheet.create({
     backgroundColor: "#ffffff",
     borderTopWidth: 1,
     borderTopColor: "#d1d5db",
-    paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 16,
+    paddingHorizontal: IS_SMALL_PHONE ? 12 : 14,
+    paddingTop: IS_SMALL_PHONE ? 8 : 10,
+    paddingBottom: IS_SMALL_PHONE ? 12 : 16,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 8,
+  },
+  travelerBottomInfo: {
+    flex: 1,
+    minWidth: 0,
   },
   travelerBottomLabel: {
     color: "#6b7280",
     fontSize: 13,
     fontWeight: "600",
+    flexShrink: 1,
   },
   travelerBottomPrice: {
     marginTop: 2,
     color: "#f97316",
-    fontSize: 24,
+    fontSize: IS_SMALL_PHONE ? 18 : 20,
     fontWeight: "900",
+    flexShrink: 1,
   },
   travelerContinueBtn: {
-    minWidth: 138,
-    height: 54,
+    minWidth: IS_SMALL_PHONE ? 96 : 116,
+    height: IS_SMALL_PHONE ? 48 : 54,
     borderRadius: 999,
     backgroundColor: "#1f8ee6",
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 18,
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 18,
+  },
+  travelerContinueBtnDisabled: {
+    backgroundColor: "#9fc6ef",
+    opacity: 0.9,
   },
   travelerContinueText: {
     color: "#ffffff",
-    fontSize: 24,
+    fontSize: IS_SMALL_PHONE ? 16 : 18,
     fontWeight: "800",
   },
   adultFormSafeArea: {
@@ -7452,12 +9655,25 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   adultFieldInput: {
-    height: 56,
-    borderBottomWidth: 1,
-    borderBottomColor: "#e5e7eb",
+    height: 52,
+    borderWidth: 1,
+    borderColor: "#e5e7eb",
+    borderRadius: 10,
+    paddingHorizontal: 14,
     color: "#111827",
-    fontSize: 19,
-    marginTop: 8,
+    fontSize: 16,
+    marginTop: 6,
+    backgroundColor: "#f9fafb",
+  },
+  adultFieldInputRequired: {
+    borderColor: "#fca5a5",
+    backgroundColor: "#fff5f5",
+  },
+  adultFieldLabel: {
+    marginTop: 16,
+    color: "#374151",
+    fontSize: 14,
+    fontWeight: "600",
   },
   adultSelectField: {
     minHeight: 68,
@@ -7520,12 +9736,13 @@ const styles = StyleSheet.create({
     backgroundColor: "#e5e7eb",
   },
   contactFormHeader: {
-    height: 74,
+    minHeight: IS_SMALL_PHONE ? 70 : 74,
     backgroundColor: "#ffffff",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     paddingHorizontal: 12,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 14 : 12) : 0,
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
   },
@@ -7542,8 +9759,10 @@ const styles = StyleSheet.create({
   },
   contactFormHeaderTitle: {
     color: "#111827",
-    fontSize: 22,
+    fontSize: IS_SMALL_PHONE ? 18 : 22,
     fontWeight: "900",
+    flex: 1,
+    textAlign: "center",
   },
   contactFormScroll: {
     flex: 1,
@@ -7602,6 +9821,16 @@ const styles = StyleSheet.create({
   contactInputPhone: {
     flex: 3,
   },
+  contactInputError: {
+    borderColor: "#ef4444",
+    borderWidth: 1.5,
+  },
+  contactErrorText: {
+    color: "#ef4444",
+    fontSize: 12,
+    marginTop: 4,
+    marginBottom: 4,
+  },
   contactSaveButton: {
     marginTop: 16,
     height: 58,
@@ -7640,28 +9869,32 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     paddingBottom: 12,
     borderBottomWidth: 1,
     borderBottomColor: "#d1d5db",
+    flexWrap: "wrap",
+    gap: 8,
   },
   bookingHeaderTitle: {
     color: "#111827",
-    fontSize: 24,
+    fontSize: IS_SMALL_PHONE ? 20 : 24,
     fontWeight: "900",
+    flexShrink: 1,
+    minWidth: 0,
   },
   bookingCloseBtn: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+    width: IS_SMALL_PHONE ? 48 : 56,
+    height: IS_SMALL_PHONE ? 48 : 56,
+    borderRadius: IS_SMALL_PHONE ? 24 : 28,
     backgroundColor: "#d8f0ff",
     alignItems: "center",
     justifyContent: "center",
   },
   bookingCloseText: {
     color: "#6b7280",
-    fontSize: 42,
-    lineHeight: 42,
+    fontSize: IS_SMALL_PHONE ? 34 : 42,
+    lineHeight: IS_SMALL_PHONE ? 34 : 42,
   },
   bookingTabsRow: {
     flexDirection: "row",
@@ -7713,23 +9946,28 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     paddingVertical: 12,
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
+    flexWrap: "wrap",
+    gap: 6,
   },
   bookingFlightCodeText: {
     color: "#374151",
-    fontSize: 17,
+    fontSize: IS_SMALL_PHONE ? 15 : 17,
     fontWeight: "800",
+    flexShrink: 1,
   },
   bookingFlightClassText: {
     color: "#6b7280",
-    fontSize: 17,
+    fontSize: IS_SMALL_PHONE ? 15 : 17,
     fontWeight: "800",
+    flexShrink: 1,
+    textAlign: "right",
   },
   bookingFlightTimelineWrap: {
-    paddingHorizontal: 20,
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
   },
@@ -7739,6 +9977,8 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
+    flexWrap: "wrap",
+    gap: 8,
   },
   bookingAirportCodePill: {
     color: "#6b7280",
@@ -7755,8 +9995,9 @@ const styles = StyleSheet.create({
   },
   bookingAirportCity: {
     color: "#111827",
-    fontSize: 18,
+    fontSize: IS_SMALL_PHONE ? 16 : 18,
     fontWeight: "800",
+    flexShrink: 1,
   },
   bookingAirportName: {
     marginTop: 2,
@@ -7768,12 +10009,12 @@ const styles = StyleSheet.create({
   },
   bookingTimeText: {
     color: "#6b7280",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     fontWeight: "700",
   },
   bookingDateText: {
     color: "#6b7280",
-    fontSize: 12,
+    fontSize: IS_SMALL_PHONE ? 11 : 12,
     marginTop: 2,
   },
   bookingDurationRow: {
@@ -7783,87 +10024,124 @@ const styles = StyleSheet.create({
   },
   bookingDurationText: {
     color: "#6b7280",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
+    flexShrink: 1,
   },
   bookingPolicyRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     paddingVertical: 14,
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
+    flexWrap: "wrap",
+    gap: 8,
   },
   bookingPolicyOk: {
     color: "#16a34a",
-    fontSize: 17,
+    fontSize: IS_SMALL_PHONE ? 15 : 17,
     fontWeight: "800",
+    flexShrink: 1,
   },
   bookingPolicyLink: {
     color: "#1f8ee6",
-    fontSize: 17,
+    fontSize: IS_SMALL_PHONE ? 15 : 17,
     fontWeight: "900",
+    flexShrink: 1,
   },
   bookingPassengerInfoRow: {
-    flexDirection: "row",
+    flexDirection: IS_SMALL_PHONE ? "column" : "row",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    alignItems: IS_SMALL_PHONE ? "flex-start" : "stretch",
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     paddingVertical: 12,
     borderBottomWidth: 1,
     borderBottomColor: "#e5e7eb",
+    gap: 8,
   },
   bookingPassengerName: {
     color: "#111827",
-    fontSize: 17,
+    fontSize: IS_SMALL_PHONE ? 15 : 17,
     fontWeight: "900",
     marginBottom: 6,
   },
   bookingPassengerSub: {
     color: "#6b7280",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     marginBottom: 4,
   },
   bookingPassengerValueWrap: {
-    alignItems: "flex-end",
-    paddingTop: 24,
+    alignItems: IS_SMALL_PHONE ? "flex-start" : "flex-end",
+    paddingTop: IS_SMALL_PHONE ? 0 : 24,
   },
   bookingPassengerValue: {
     color: "#374151",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     marginBottom: 6,
   },
   bookingPriceRow: {
-    flexDirection: "row",
+    flexDirection: IS_SMALL_PHONE ? "column" : "row",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    alignItems: IS_SMALL_PHONE ? "flex-start" : "center",
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     paddingVertical: 10,
+    gap: 4,
   },
   bookingPriceLabel: {
     color: "#6b7280",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     flex: 1,
     paddingRight: 12,
+    flexShrink: 1,
   },
   bookingPriceValue: {
     color: "#6b7280",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     fontWeight: "500",
+    flexShrink: 1,
+    textAlign: IS_SMALL_PHONE ? "left" : "right",
   },
   bookingTotalRow: {
     flexDirection: "row",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
     paddingVertical: 12,
+    flexWrap: "wrap",
+    gap: 6,
   },
   bookingTotalLabel: {
     color: "#374151",
-    fontSize: 19,
+    fontSize: IS_SMALL_PHONE ? 16 : 19,
     fontWeight: "700",
+    flexShrink: 1,
   },
   bookingTotalValue: {
     color: "#374151",
-    fontSize: 19,
+    fontSize: IS_SMALL_PHONE ? 16 : 19,
     fontWeight: "700",
+    flexShrink: 1,
+  },
+  bookingPromoRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    paddingHorizontal: IS_SMALL_PHONE ? 14 : 20,
+    paddingTop: 2,
+    paddingBottom: 12,
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  bookingPromoLabel: {
+    color: "#1d4ed8",
+    fontSize: IS_SMALL_PHONE ? 13 : 15,
+    fontWeight: "700",
+    flexShrink: 1,
+  },
+  bookingPromoValue: {
+    color: "#1d4ed8",
+    fontSize: IS_SMALL_PHONE ? 13 : 15,
+    fontWeight: "800",
+    flexShrink: 1,
   },
   bookingRewardRow: {
     marginTop: 8,
@@ -7926,6 +10204,16 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(0,0,0,0.35)",
     justifyContent: "flex-end",
   },
+  pickerOverlayInline: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: "rgba(0,0,0,0.35)",
+    justifyContent: "flex-end",
+    zIndex: 10,
+  },
   pickerBackdrop: {
     flex: 1,
   },
@@ -7976,14 +10264,15 @@ const styles = StyleSheet.create({
     marginHorizontal: 16,
     height: 56,
     borderRadius: 10,
-    backgroundColor: "#1f8ee6",
-    alignItems: "center",
-    justifyContent: "center",
+    paddingHorizontal: IS_SMALL_PHONE ? 12 : 16,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 10 : 8) : 10,
+    paddingBottom: IS_SMALL_PHONE ? 8 : 10,
   },
   genderDoneButtonText: {
     color: "#ffffff",
     fontSize: 22,
     fontWeight: "800",
+    minHeight: IS_SMALL_PHONE ? 64 : 72,
   },
   countryPickerSafeArea: {
     flex: 1,
@@ -8009,7 +10298,8 @@ const styles = StyleSheet.create({
   countrySearchIcon: {
     color: "#9ca3af",
     fontSize: 24,
-    marginRight: 8,
+    marginLeft: 8,
+    marginRight: 6,
   },
   countrySearchInput: {
     flex: 1,
@@ -8017,9 +10307,10 @@ const styles = StyleSheet.create({
     fontSize: 17,
   },
   countryCancelText: {
+    fontSize: IS_SMALL_PHONE ? 13 : 15,
     color: "#ffffff",
-    fontSize: 20,
     fontWeight: "700",
+    lineHeight: IS_SMALL_PHONE ? 16 : 18,
   },
   countryListScroll: {
     flex: 1,
@@ -8046,33 +10337,30 @@ const styles = StyleSheet.create({
   seatHeaderArea: {
     backgroundColor: "#1f8ee6",
     paddingHorizontal: 12,
-    paddingTop: 10,
-    paddingBottom: 12,
+    paddingTop: Platform.OS === "ios" ? (IS_SMALL_PHONE ? 16 : 14) : 10,
+    paddingBottom: IS_SMALL_PHONE ? 10 : 12,
   },
   seatHeaderRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  seatHeaderBackBtn: {
-    width: 38,
-    height: 38,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  seatHeaderBackText: {
-    color: "#ffffff",
-    fontSize: 30,
-    lineHeight: 30,
-  },
   seatHeaderTitle: {
     color: "#ffffff",
-    fontSize: 17,
-    fontWeight: "800",
+    fontSize: IS_SMALL_PHONE ? 15 : 17,
+    fontSize: IS_SMALL_PHONE ? 10 : 11,
+    textAlign: "center",
+    textAlign: "right",
+  },
+  seatHeaderSub: {
+    color: "rgba(255,255,255,0.75)",
+    fontSize: IS_SMALL_PHONE ? 10 : 12,
+    marginTop: 2,
+    textAlign: "center",
   },
   seatPassengerCard: {
     marginTop: 12,
-    width: 180,
+    width: IS_SMALL_PHONE ? 156 : 180,
     backgroundColor: "#ffffff",
     borderRadius: 8,
     borderWidth: 2,
@@ -8179,12 +10467,12 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   seatHeaderLeftCols: {
-    width: 168,
+    width: IS_SMALL_PHONE ? 144 : 168,
     flexDirection: "row",
     justifyContent: "space-between",
   },
   seatHeaderRightCols: {
-    width: 168,
+    width: IS_SMALL_PHONE ? 144 : 168,
     flexDirection: "row",
     justifyContent: "space-between",
   },
@@ -8193,8 +10481,8 @@ const styles = StyleSheet.create({
   },
   seatColHeaderText: {
     color: "#6b7280",
-    fontSize: 16,
-    width: 48,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
+    width: IS_SMALL_PHONE ? 40 : 48,
     textAlign: "center",
   },
   seatRowWrap: {
@@ -8205,7 +10493,7 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   seatSideCols: {
-    width: 168,
+    width: IS_SMALL_PHONE ? 144 : 168,
     flexDirection: "row",
     justifyContent: "space-between",
   },
@@ -8216,8 +10504,8 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
   seatCell: {
-    width: 48,
-    height: 40,
+    width: IS_SMALL_PHONE ? 40 : 48,
+    height: IS_SMALL_PHONE ? 36 : 40,
     borderRadius: 8,
     backgroundColor: "#1f8ee6",
     alignItems: "center",
@@ -8231,7 +10519,7 @@ const styles = StyleSheet.create({
   },
   seatCellText: {
     color: "#ffffff",
-    fontSize: 16,
+    fontSize: IS_SMALL_PHONE ? 14 : 16,
     fontWeight: "800",
   },
   seatCellTextDisabled: {
@@ -8245,8 +10533,8 @@ const styles = StyleSheet.create({
     backgroundColor: "#ffffff",
     borderTopWidth: 1,
     borderTopColor: "#d1d5db",
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: IS_SMALL_PHONE ? 10 : 12,
+    paddingVertical: IS_SMALL_PHONE ? 8 : 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -8263,9 +10551,9 @@ const styles = StyleSheet.create({
     fontWeight: "900",
   },
   seatSaveBtn: {
-    minWidth: 126,
-    height: 58,
-    borderRadius: 10,
+    minWidth: IS_SMALL_PHONE ? 86 : 110,
+    height: IS_SMALL_PHONE ? 48 : 58,
+    borderRadius: IS_SMALL_PHONE ? 8 : 10,
     backgroundColor: "#1f8ee6",
     alignItems: "center",
     justifyContent: "center",
@@ -8273,7 +10561,7 @@ const styles = StyleSheet.create({
   },
   seatSaveBtnText: {
     color: "#ffffff",
-    fontSize: 18,
+    fontSize: IS_SMALL_PHONE ? 13 : 16,
     fontWeight: "800",
   },
   bottomNav: {
@@ -8669,7 +10957,9 @@ const styles = StyleSheet.create({
   },
   discoverResultRight: {
     alignItems: "flex-end",
-    minWidth: 120,
+    minWidth: IS_SMALL_PHONE ? 82 : 96,
+    maxWidth: "42%",
+    flexShrink: 1,
   },
   discoverResultLabel: {
     color: "#7b7b7b",
@@ -8711,6 +11001,236 @@ const styles = StyleSheet.create({
     color: "#ffffff",
     fontSize: 18,
     fontWeight: "900",
+  },
+
+  // ── Seat redesign styles ──
+  planeNoseCap: { alignItems: 'center', paddingTop: 8, paddingBottom: 4 },
+  planeNoseShape: { width: 60, height: 30, backgroundColor: '#e5e7eb', borderTopLeftRadius: 30, borderTopRightRadius: 30 },
+  planeTailCap: { height: 30, backgroundColor: '#e5e7eb', marginHorizontal: 20, borderBottomLeftRadius: 20, borderBottomRightRadius: 20, marginBottom: 8 },
+  cabinSection: { marginHorizontal: 12, marginBottom: 6, borderRadius: 10, overflow: 'hidden', backgroundColor: '#fff', shadowColor: '#000', shadowOpacity: 0.06, shadowRadius: 4, elevation: 2 },
+  cabinLabelBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8 },
+  cabinLabelText: { color: '#fff', fontWeight: '700', fontSize: 14 },
+  cabinFeeChip: { backgroundColor: 'rgba(255,255,255,0.25)', borderRadius: 12, paddingHorizontal: 8, paddingVertical: 3 },
+  cabinFeeChipText: { color: '#fff', fontSize: 12, fontWeight: '600' },
+  seatColHeaderWrap: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 4, backgroundColor: '#f9fafb' },
+  seatColHeader: { flex: 1, alignItems: 'center' },
+  seatColHeaderTxt: { fontSize: 11, color: '#6b7280', fontWeight: '600' },
+  seatAisleHeader: { width: 36 },
+  planeRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 3 },
+  seatGroup: { flex: 1, flexDirection: 'row', gap: 3 },
+  seatBtn: { flex: 1, height: 36, borderRadius: 6, borderWidth: 1.5, alignItems: 'center', justifyContent: 'center' },
+  seatBtnDisabled: { backgroundColor: '#e5e7eb', borderColor: '#d1d5db' },
+  seatBtnTxt: { fontSize: 11, fontWeight: '600', color: '#374151' },
+  seatBtnTxtDisabled: { color: '#9ca3af' },
+  seatRowNumWrap: { width: 36, alignItems: 'center' },
+  seatRowNum: { fontSize: 11, color: '#9ca3af' },
+  seatLegendRow: { flexDirection: 'row', justifyContent: 'center', gap: 16, paddingVertical: 8, backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#f3f4f6' },
+  seatLegendItem: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  seatLegendDot: { width: 14, height: 14, borderRadius: 3 },
+  seatLegendText: { fontSize: 11, color: '#6b7280' },
+
+  // ── Payment QR Modal styles ──
+  payQRPage: { flex: 1, backgroundColor: '#f8fafc' },
+  payQRHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: Platform.OS === 'ios' ? (IS_SMALL_PHONE ? 16 : 14) : 14, paddingBottom: IS_SMALL_PHONE ? 10 : 14, backgroundColor: '#0f172a' },
+  payQRBackBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center' },
+  payQRBackTxt: { color: '#fff', fontSize: 18, fontWeight: '700' },
+  payQRTitle: { color: '#fff', fontSize: IS_SMALL_PHONE ? 15 : 17, fontWeight: '700', textAlign: 'center', flex: 1, minWidth: 0 },
+  payQRContent: { padding: 16, gap: 14 },
+  payQRTimerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: '#e0f2fe', borderRadius: 12, paddingHorizontal: 16, paddingVertical: 12 },
+  payQRTimerRowExpired: { backgroundColor: '#fee2e2' },
+  payQRTimerLabel: { fontSize: 13, color: '#0369a1', fontWeight: '600' },
+  payQRTimerText: { fontSize: 22, fontWeight: '800', color: '#0369a1', letterSpacing: 1 },
+  payQRTimerTextExpired: { color: '#dc2626' },
+  payQRAmountCard: { backgroundColor: '#fff', borderRadius: 14, padding: 16, shadowColor: '#000', shadowOpacity: 0.06, shadowRadius: 6, elevation: 2 },
+  payQRAmountLabel: { fontSize: 13, color: '#6b7280', marginBottom: 4 },
+  payQRAmountValue: { fontSize: IS_SMALL_PHONE ? 20 : 24, fontWeight: '800', color: '#0f172a', marginBottom: 12 },
+  payQRBreakdown: { borderTopWidth: 1, borderTopColor: '#f3f4f6', paddingTop: 10, gap: 6 },
+  payQRBreakRow: { flexDirection: 'row', justifyContent: 'space-between' },
+  payQRBreakLabel: { fontSize: 13, color: '#6b7280' },
+  payQRBreakValue: { fontSize: 13, color: '#374151', fontWeight: '600' },
+  payQRBreakTotalRow: { borderTopWidth: 1, borderTopColor: '#e5e7eb', paddingTop: 8, marginTop: 2 },
+  payQRBreakLabelTotal: { fontSize: 14, color: '#0f172a', fontWeight: '800' },
+  payQRBreakValueTotal: { fontSize: 14, color: '#0f172a', fontWeight: '900' },
+  payQRCodeSection: { backgroundColor: '#fff', borderRadius: 14, padding: 20, alignItems: 'center', shadowColor: '#000', shadowOpacity: 0.06, shadowRadius: 6, elevation: 2 },
+  payPromoSection: { marginTop: 12, marginBottom: 8, marginHorizontal: 0, paddingHorizontal: 0 },
+  payPromoLabel: { fontSize: 13, color: '#6b7280', marginBottom: 6 },
+  payPromoRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  payPromoChipsRow: { flexDirection: 'row', gap: 8, marginTop: 8, flexWrap: 'wrap' },
+  bookingUsePromoSection: { marginTop: 12, marginBottom: 12 },
+  bookingUsePromoLabel: { fontSize: 13, color: '#6b7280', marginBottom: 6 },
+  bookingUsePromoRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  bookingPromoInput: { flex: 1, borderWidth: 1, borderColor: '#e5e7eb', borderRadius: 8, padding: 8, color: '#111827' },
+  bookingPromoApplyBtn: { backgroundColor: '#2563eb', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, marginLeft: 8 },
+  bookingPromoApplyBtnSuccess: { backgroundColor: '#16a34a' },
+  bookingPromoApplyText: { color: '#fff', fontWeight: '700' },
+  bookingPromoApplyTextSuccess: { color: '#fff' },
+  bookingPromoChipsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
+  promoChip: { backgroundColor: '#eef2ff', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999 },
+  promoChipText: { color: '#1e40af', fontWeight: '700' },
+  payQRCodeWrap: { position: 'relative', padding: 12, borderRadius: 12, borderWidth: 2, borderColor: '#e2e8f0' },
+  payQRCodeBlurred: { opacity: 0.15 },
+  payQRExpiredOverlay: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.85)', borderRadius: 12, alignItems: 'center', justifyContent: 'center', padding: 16, gap: 10, zIndex: 10 },
+  payQRExpiredIcon: { fontSize: 32 },
+  payQRExpiredText: { color: '#fff', fontWeight: '700', fontSize: 15, textAlign: 'center' },
+  payQRRetryBtn: { backgroundColor: '#1d4ed8', borderRadius: 10, paddingVertical: 10, paddingHorizontal: 20 },
+  payQRRetryTxt: { color: '#fff', fontWeight: '700', fontSize: 14 },
+  payQRCancelBtn: { borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.4)', borderRadius: 10, paddingVertical: 9, paddingHorizontal: 20 },
+  payQRCancelTxt: { color: 'rgba(255,255,255,0.8)', fontSize: 13, fontWeight: '600' },
+  payQRHint: { marginTop: 12, fontSize: 13, color: '#6b7280', textAlign: 'center' },
+  payQRBankInfo: { fontSize: 12, color: '#374151', textAlign: 'center', marginTop: 2 },
+
+  // ── Flight list forecast footer ──
+  resultSortOnlyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+  },
+  inlineResetBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    backgroundColor: '#fee2e2',
+    borderRadius: 8,
+  },
+  inlineResetText: {
+    fontSize: 12,
+    color: '#dc2626',
+    fontWeight: '600',
+  },
+  flightListForecastFooter: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: '#fff',
+    borderTopWidth: 1,
+    borderTopColor: '#e5e7eb',
+  },
+  flightListForecastBtn: {
+    backgroundColor: '#0f172a',
+    borderRadius: 12,
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
+  flightListForecastBtnText: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+    textAlign: 'center',
+    paddingHorizontal: 10,
+  },
+
+  // ── Airline Forecast Modal ──
+  forecastSafe: {
+    flex: 1,
+    backgroundColor: '#f8fafc',
+  },
+  forecastHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#0f172a',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+  },
+  forecastBackBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  forecastBackTxt: {
+    color: '#fff',
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  forecastTitle: {
+    color: '#fff',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  forecastContent: {
+    padding: 16,
+    gap: 14,
+    paddingBottom: 32,
+  },
+  forecastSubtitle: {
+    fontSize: 13,
+    color: '#6b7280',
+    marginBottom: 4,
+    textAlign: 'center',
+  },
+  forecastEmpty: {
+    textAlign: 'center',
+    color: '#9ca3af',
+    fontSize: 14,
+    marginTop: 40,
+  },
+  forecastCard: {
+    backgroundColor: '#fff',
+    borderRadius: 14,
+    padding: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.06,
+    shadowRadius: 6,
+    elevation: 2,
+  },
+  forecastCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  forecastAirlineDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginRight: 8,
+  },
+  forecastAirlineName: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#1e293b',
+  },
+  forecastTrendBadge: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  forecastCurrentPrice: {
+    fontSize: 13,
+    color: '#6b7280',
+    marginBottom: 10,
+  },
+  forecastChartRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 3,
+    height: 70,
+    marginBottom: 6,
+  },
+  forecastBarWrap: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+  },
+  forecastBar: {
+    width: '100%',
+    borderRadius: 3,
+    minHeight: 4,
+  },
+  forecastBarLabel: {
+    fontSize: 9,
+    color: '#9ca3af',
+    marginTop: 2,
+  },
+  forecastBestTime: {
+    fontSize: 12,
+    color: '#374151',
+    fontStyle: 'italic',
+    marginTop: 4,
   },
 });
 

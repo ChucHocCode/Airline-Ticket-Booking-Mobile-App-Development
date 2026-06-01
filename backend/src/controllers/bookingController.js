@@ -4,6 +4,81 @@ function createBookingCode() {
   return `MB${Date.now().toString().slice(-8)}`;
 }
 
+async function listBookings(req, res, next) {
+  try {
+    const [rows] = await db.promise().query(`
+      SELECT
+        b.booking_code   AS bookingCode,
+        b.customer_name  AS passenger,
+        b.flight_id      AS flightId,
+        b.total_price    AS totalPrice,
+        b.note           AS reason,
+        CASE b.status
+          WHEN 'CONFIRMED'  THEN 'reserved'
+          WHEN 'PAID'       THEN 'paid'
+          WHEN 'CANCELLED'  THEN 'cancelled'
+          WHEN 'REFUNDED'   THEN 'refunded'
+          WHEN 'EXCHANGED'  THEN 'exchanged'
+          ELSE 'reserved'
+        END AS status,
+        CASE b.status
+          WHEN 'CONFIRMED'  THEN 'Đặt vé thành công'
+          WHEN 'PAID'       THEN 'Thanh toán thành công'
+          WHEN 'CANCELLED'  THEN 'Đã hủy vé'
+          WHEN 'REFUNDED'   THEN 'Hoàn vé thành công'
+          WHEN 'EXCHANGED'  THEN 'Đổi vé thành công'
+          ELSE ''
+        END AS latestEvent
+      FROM bookings b
+      ORDER BY b.created_at DESC
+    `);
+    res.json({ success: true, data: rows });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateBookingStatus(req, res, next) {
+  const { code } = req.params;
+  const { status } = req.body;
+  const dbStatusMap = {
+    reserved: 'CONFIRMED',
+    paid:     'PAID',
+    cancelled:'CANCELLED',
+    refunded: 'REFUNDED',
+    exchanged:'EXCHANGED',
+  };
+  const dbStatus = dbStatusMap[status];
+  if (!dbStatus) {
+    return res.status(400).json({ success: false, message: 'Trạng thái không hợp lệ.' });
+  }
+  try {
+    await db.promise().query(
+      'UPDATE bookings SET status = ? WHERE booking_code = ?',
+      [dbStatus, code],
+    );
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function cancelBooking(req, res, next) {
+  const { code } = req.params;
+  try {
+    const [result] = await db.promise().query(
+      "UPDATE bookings SET status = 'CANCELLED' WHERE booking_code = ? AND status = 'CONFIRMED'",
+      [code],
+    );
+    if (result.affectedRows === 0) {
+      return res.status(400).json({ success: false, message: 'Không thể hủy vé (đã thanh toán hoặc không tồn tại).' });
+    }
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+}
+
 async function createBooking(req, res, next) {
   const {
     flightId,
@@ -13,6 +88,7 @@ async function createBooking(req, res, next) {
     passengers = 1,
     travelClass = 'Economy',
     note = '',
+    totalPrice: overrideTotal,
   } = req.body;
 
   if (!flightId || !customerName || !phone) {
@@ -46,7 +122,9 @@ async function createBooking(req, res, next) {
     }
 
     const bookingCode = createBookingCode();
-    const totalPrice = Number(flight.price) * passengerCount;
+    const totalPrice = (overrideTotal && Number(overrideTotal) > 0)
+      ? Number(overrideTotal)
+      : Number(flight.price) * passengerCount;
 
     const [insertResult] = await conn.query(
       `INSERT INTO bookings
@@ -121,4 +199,4 @@ async function lookupBookingsByPhone(req, res, next) {
   }
 }
 
-module.exports = { createBooking, lookupBookingsByPhone };
+module.exports = { listBookings, createBooking, updateBookingStatus, cancelBooking, lookupBookingsByPhone };
